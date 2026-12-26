@@ -96,13 +96,26 @@ def assign_splits(
     cold_concept_ratio: float = 0.15,
     seed: str = "kt_hybrid_v1",
 ) -> Tuple[Dict[str, List[CanonicalEvent]], Set[str]]:
-    """Deterministic student-grouped splits + context-seeded cold-concept split."""
+    """Deterministic student-grouped splits + text-aware cold-concept holdout."""
     event_list = list(events)
-    all_concepts = sorted({e.concept_id for e in event_list})
-    cold_concepts: Set[str] = {
-        cid for cid in all_concepts
-        if hash_to_unit_float(f"{seed}:concept:{cid}") < cold_concept_ratio
-    }
+
+    # Group concept_ids by normalized text when available so duplicate texts
+    # (e.g., 'pattern finding' -> id 22 & 312) always move together.
+    def _split_key(e: CanonicalEvent) -> str:
+        if e.has_text and e.concept_text:
+            norm = normalize_text(e.concept_text)
+            if norm:
+                return f"text:{norm.lower()}"
+        return f"id:{e.concept_id}"
+
+    key_to_cids: Dict[str, Set[str]] = {}
+    for e in event_list:
+        key_to_cids.setdefault(_split_key(e), set()).add(e.concept_id)
+
+    cold_concepts: Set[str] = set()
+    for skey in sorted(key_to_cids):
+        if hash_to_unit_float(f"{seed}:concept:{skey}") < cold_concept_ratio:
+            cold_concepts.update(key_to_cids[skey])
 
     splits: Dict[str, List[CanonicalEvent]] = {
         "train": [],
@@ -133,7 +146,6 @@ def assign_splits(
 
     return splits, cold_concepts
 
-
 def save_events_jsonl(events: Iterable[CanonicalEvent], path: str | Path) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,5 +165,6 @@ def load_events_jsonl(path: str | Path) -> List[CanonicalEvent]:
             row["aux_mask"] = tuple(row["aux_mask"])
             row["struct"] = tuple(row["struct"])
             row["struct_mask"] = tuple(row["struct_mask"])
+            row.pop("type", None)
             events.append(CanonicalEvent(**row))
     return events

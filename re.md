@@ -1,0 +1,1 @@
+data processing -> adapter -> canonical schema-> embedding (has_txt==1) -> split -> sequencing -> model
