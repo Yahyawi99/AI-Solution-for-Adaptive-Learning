@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from adapters.schema import AUX_FEATURE_NAMES, STRUCT_FEATURE_NAMES
-from kt.dataset import GRAN_TO_IDX, PAD_IDX
+from kt.dataset import GRAN_TO_IDX, PAD_IDX, UNK_IDX
 
 
 @dataclass
@@ -25,6 +25,8 @@ class AKTConfig:
     dropout: float = 0.25
     text_dropout: float = 0.35
     text_noise_std: float = 0.02
+    residual_id_scale: float = 0.25
+    concept_id_dropout: float = 0.50
     use_text_path: bool = True  # True = AKT-Hybrid, False = AKT-ID baseline
 
 
@@ -167,6 +169,7 @@ class HybridAKT(nn.Module):
         # 1. Concept representations
         self.id_emb = nn.Embedding(cfg.num_concepts, d, padding_idx=PAD_IDX)
         self.gran_emb = nn.Embedding(cfg.num_granularities, d)
+        self.time_proj = nn.Linear(1, d, bias=False)
 
         # Single linear projection for text embeddings (avoids overfitting ~95 training skills)
         self.text_proj = nn.Linear(cfg.emb_dim, d)
@@ -223,11 +226,18 @@ class HybridAKT(nn.Module):
                 t_emb = t_emb + torch.randn_like(t_emb) * self.cfg.text_noise_std
             text_rep = self.text_drop(self.text_norm(self.text_proj(t_emb)))
             h_txt = batch["has_text"].unsqueeze(-1)  # (B, L, 1)
-            base_concept = h_txt * text_rep + (1.0 - h_txt) * id_rep
+            known_concept = (batch["concept_idx"] != UNK_IDX) & (batch["concept_idx"] != PAD_IDX)
+            residual_mask = known_concept.unsqueeze(-1).to(id_rep.dtype)
+            if self.training and self.cfg.concept_id_dropout > 0.0:
+                keep_id = torch.rand_like(batch["has_text"]) >= self.cfg.concept_id_dropout
+                residual_mask = residual_mask * keep_id.unsqueeze(-1).to(id_rep.dtype)
+            residual_id = id_rep * residual_mask * self.cfg.residual_id_scale
+            base_concept = h_txt * (text_rep + residual_id) + (1.0 - h_txt) * id_rep
         else:
             base_concept = id_rep
 
-        return base_concept + struct_rep + gran_rep
+        time_rep = self.time_proj(batch["log_delta_t"].unsqueeze(-1))
+        return base_concept + struct_rep + gran_rep + time_rep
 
     def forward(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """

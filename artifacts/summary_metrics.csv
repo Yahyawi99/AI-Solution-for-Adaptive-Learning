@@ -1,7 +1,6 @@
-dataset,model,best_epoch,val_auc,val_bce,val_brier,test_seen_auc,test_seen_bce,test_seen_brier,test_cold_context_auc,test_cold_context_bce,test_cold_context_brier
-assistments,Constant-Mean,,0.5,0.6424,0.2251,0.5,0.6432,0.2255,0.5,0.631,0.2195
-delfi22,Constant-Mean,,0.5,0.4985,0.1141,0.5,0.5917,0.1452,,,
-assistments,akt_id,21.0,0.8086,0.4792,0.1593,0.8098,0.4762,0.1582,0.7067,0.5951,0.2011
-assistments,akt_hybrid,27.0,0.807,0.4805,0.1597,0.8069,0.4774,0.1587,0.7111,0.5692,0.1894
-delfi22,akt_hybrid,2.0,0.5653,0.492,0.112,0.6502,0.5805,0.1411,,,
-delfi22,akt_hybrid_compact,3.0,0.5414,0.4927,0.1121,0.6054,0.5784,0.14,,,
+dataset,model,best_epoch,val_auc,val_bce,val_brier,val_raw_bce,val_raw_brier,val_calibrated_bce,val_calibrated_brier,test_seen_auc,test_seen_bce,test_seen_brier,test_seen_raw_bce,test_seen_raw_brier,test_seen_calibrated_bce,test_seen_calibrated_brier,test_cold_context_auc,test_cold_context_bce,test_cold_context_brier,test_cold_context_raw_bce,test_cold_context_raw_brier,test_cold_context_calibrated_bce,test_cold_context_calibrated_brier
+assistments,Constant-Mean,,0.5,0.6424,0.2251,0.6424,0.2251,0.6424,0.2251,0.5,0.6432,0.2255,0.6432,0.2255,0.6432,0.2255,0.5,0.631,0.2195,0.631,0.2195,0.631,0.2195
+delfi22,Constant-Mean,,0.5,0.4985,0.1141,0.4985,0.1141,0.4985,0.1141,0.5,0.5917,0.1452,0.5917,0.1452,0.5917,0.1452,,,,,,,
+assistments,akt_id,21.0,0.8176,0.4692,0.156,0.4692,0.156,0.4686,0.1559,0.8187,0.4651,0.1546,0.4651,0.1546,0.4648,0.1545,0.7016,0.5746,0.1948,0.5746,0.1948,0.5734,0.1946
+assistments,akt_hybrid,33.0,0.8222,0.4631,0.1541,0.4631,0.1541,0.4617,0.1539,0.8222,0.4613,0.1531,0.4613,0.1531,0.4599,0.153,0.7272,0.5569,0.1858,0.5569,0.1858,0.5526,0.185
+delfi22,akt_hybrid,20.0,0.6083,0.5045,0.117,0.5045,0.117,0.4882,0.1114,0.6871,0.546,0.1263,0.546,0.1263,0.54,0.1246,,,,,,,

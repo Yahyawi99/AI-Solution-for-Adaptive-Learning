@@ -10,5 +10,7 @@
   "dropout": 0.35,
   "text_dropout": 0.35,
   "text_noise_std": 0.02,
+  "residual_id_scale": 0.25,
+  "concept_id_dropout": 0.5,
   "use_text_path": true
 }
