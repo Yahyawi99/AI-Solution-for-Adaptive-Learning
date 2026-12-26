@@ -1,0 +1,19 @@
+{
+  "dataset_name": "assistments",
+  "run_name": "akt_hybrid",
+  "max_len": 200,
+  "batch_size": 64,
+  "epochs": 30,
+  "lr": 0.001,
+  "weight_decay": 0.02,
+  "grad_clip": 1.0,
+  "patience": 6,
+  "seed": 42,
+  "d_model": 128,
+  "n_heads": 4,
+  "n_layers": 2,
+  "dropout": 0.25,
+  "text_dropout": 0.35,
+  "text_noise_std": 0.02,
+  "use_text_path": true
+}
