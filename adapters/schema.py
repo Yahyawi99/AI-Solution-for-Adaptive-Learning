@@ -27,6 +27,7 @@ STRUCT_FEATURE_NAMES: Tuple[str, ...] = (
     "log_section_activity_count",  # log1p(len(sequence.split(","))) neighborhood density
 )
 
+
 def normalize_text(text: Optional[str]) -> Optional[str]:
     """Sanitize HTML/whitespace and map privacy redactions (<removed>) to None."""
     if text is None:
@@ -96,11 +97,9 @@ def assign_splits(
     cold_concept_ratio: float = 0.15,
     seed: str = "kt_hybrid_v1",
 ) -> Tuple[Dict[str, List[CanonicalEvent]], Set[str]]:
-    """Deterministic student-grouped splits + text-aware cold-concept holdout."""
+    """Deterministic student-grouped splits + exact-fraction, text-aware cold-concept holdout."""
     event_list = list(events)
 
-    # Group concept_ids by normalized text when available so duplicate texts
-    # (e.g., 'pattern finding' -> id 22 & 312) always move together.
     def _split_key(e: CanonicalEvent) -> str:
         if e.has_text and e.concept_text:
             norm = normalize_text(e.concept_text)
@@ -112,10 +111,14 @@ def assign_splits(
     for e in event_list:
         key_to_cids.setdefault(_split_key(e), set()).add(e.concept_id)
 
+    sorted_keys = sorted(
+        key_to_cids.keys(),
+        key=lambda sk: hash_to_unit_float(f"{seed}:concept:{sk}"),
+    )
+    n_cold = int(round(len(sorted_keys) * cold_concept_ratio)) if cold_concept_ratio > 0 else 0
     cold_concepts: Set[str] = set()
-    for skey in sorted(key_to_cids):
-        if hash_to_unit_float(f"{seed}:concept:{skey}") < cold_concept_ratio:
-            cold_concepts.update(key_to_cids[skey])
+    for skey in sorted_keys[:n_cold]:
+        cold_concepts.update(key_to_cids[skey])
 
     splits: Dict[str, List[CanonicalEvent]] = {
         "train": [],
@@ -145,6 +148,7 @@ def assign_splits(
             splits["train"].extend(e for e in seq if e.concept_id not in cold_concepts)
 
     return splits, cold_concepts
+
 
 def save_events_jsonl(events: Iterable[CanonicalEvent], path: str | Path) -> Path:
     out_path = Path(path)
