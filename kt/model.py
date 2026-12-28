@@ -11,15 +11,6 @@ import torch.nn.functional as F
 from adapters.schema import AUX_FEATURE_NAMES, STRUCT_FEATURE_NAMES
 from kt.dataset import GRAN_TO_IDX, PAD_IDX, UNK_IDX
 
-SHARED_BACKBONE_PREFIXES = (
-    "q_blocks.",
-    "y_blocks.",
-    "retriever.",
-    "outcome_proj.",
-    "gran_emb.",
-    "time_proj.",
-)
-
 
 @dataclass
 class AKTConfig:
@@ -37,10 +28,6 @@ class AKTConfig:
     residual_id_scale: float = 0.25
     concept_id_dropout: float = 0.50
     use_text_path: bool = True  # True = AKT-Hybrid, False = AKT-ID baseline
-    # Multi-source safeguards (backward-compatible defaults for single-domain runs)
-    num_domains: int = 1
-    use_domain_heads: bool = False
-    use_domain_emb: bool = False
 
 
 def _safe_masked_softmax(logits: torch.Tensor, allow_mask: torch.Tensor) -> torch.Tensor:
@@ -53,16 +40,6 @@ def _safe_masked_softmax(logits: torch.Tensor, allow_mask: torch.Tensor) -> torc
     masked = logits.masked_fill(~allow_mask, -1e9)
     probs = torch.softmax(masked, dim=-1)
     return torch.where(has_any, probs * allow_mask.to(probs.dtype), torch.zeros_like(probs))
-
-
-def _make_prediction_head(d_model: int, dropout: float) -> nn.Sequential:
-    return nn.Sequential(
-        nn.LayerNorm(d_model * 2),
-        nn.Linear(d_model * 2, d_model),
-        nn.GELU(),
-        nn.Dropout(dropout),
-        nn.Linear(d_model, 1),
-    )
 
 
 class MonotonicMultiHeadAttention(nn.Module):
@@ -97,32 +74,41 @@ class MonotonicMultiHeadAttention(nn.Module):
         key_valid_mask: torch.Tensor,
         strict_causal: bool = False,
     ) -> torch.Tensor:
+        """
+        Args:
+            q, k, v: (B, L, d_model)
+            key_valid_mask: (B, L) bool — True for non-padding positions
+            strict_causal: if True, allow tau < t; if False, allow tau <= t
+        """
         B, L, _ = q.shape
         device = q.device
 
-        qh = self.q_proj(q).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
+        qh = self.q_proj(q).view(B, L, self.n_heads, self.d_k).transpose(1, 2)  # (B, H, L, d_k)
         kh = self.k_proj(k).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
         vh = self.v_proj(v).view(B, L, self.n_heads, self.d_k).transpose(1, 2)
 
-        scores = torch.matmul(qh, kh.transpose(-2, -1)) / math.sqrt(self.d_k)
+        scores = torch.matmul(qh, kh.transpose(-2, -1)) / math.sqrt(self.d_k)  # (B, H, L, L)
 
+        # Build causal + padding mask: (B, 1, L, L)
         idx = torch.arange(L, device=device)
-        diff = idx.unsqueeze(1) - idx.unsqueeze(0)
+        diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # t - tau, shape (L, L)
         causal_mask = (diff > 0) if strict_causal else (diff >= 0)
         allow_mask = causal_mask.unsqueeze(0).unsqueeze(0) & key_valid_mask[:, None, None, :]
 
+        # Context-aware monotonic distance d(t, tau)
         base_probs = _safe_masked_softmax(scores, allow_mask)
+        # Intervening attention mass strictly between tau and t: sum_{j > tau} p(t, j)
         rev_cum = torch.cumsum(base_probs.flip(-1), dim=-1).flip(-1)
         intervening = (rev_cum - base_probs).clamp(min=0.0)
         dist = diff.clamp(min=0).to(scores.dtype).unsqueeze(0).unsqueeze(0) * intervening
 
-        gamma = F.softplus(self.decay_theta)
+        gamma = F.softplus(self.decay_theta)  # > 0
         decayed_scores = scores - gamma * dist
 
         attn = _safe_masked_softmax(decayed_scores, allow_mask)
         attn = self.attn_drop(attn)
 
-        out = torch.matmul(attn, vh)
+        out = torch.matmul(attn, vh)  # (B, H, L, d_k)
         out = out.transpose(1, 2).contiguous().view(B, L, self.d_model)
         return self.out_proj(out)
 
@@ -173,7 +159,6 @@ class HybridAKT(nn.Module):
       - Text path (has_text=1): regularized linear projection of frozen semantic embeddings
       - Fallback path (has_text=0): learned concept_id embedding + Moodle structural signals
       - Strictly causal knowledge retriever (tau < t) with zero target leakage
-      - Optional domain conditioning + domain-specific readout heads for joint multi-source training
     """
 
     def __init__(self, cfg: AKTConfig) -> None:
@@ -186,17 +171,12 @@ class HybridAKT(nn.Module):
         self.gran_emb = nn.Embedding(cfg.num_granularities, d)
         self.time_proj = nn.Linear(1, d, bias=False)
 
-        # Safeguard 2a: Lightweight domain conditioning embedding
-        if cfg.num_domains > 1 and cfg.use_domain_emb:
-            self.domain_emb: nn.Embedding | None = nn.Embedding(cfg.num_domains, d)
-            nn.init.normal_(self.domain_emb.weight, mean=0.0, std=0.02)
-        else:
-            self.domain_emb = None
-
+        # Single linear projection for text embeddings (avoids overfitting ~95 training skills)
         self.text_proj = nn.Linear(cfg.emb_dim, d)
         self.text_norm = nn.LayerNorm(d)
         self.text_drop = nn.Dropout(cfg.text_dropout)
 
+        # Structural fallback encoder (values + masks -> d_model, gated by any observed struct)
         self.struct_proj = nn.Sequential(
             nn.Linear(cfg.struct_dim * 2, d),
             nn.LayerNorm(d),
@@ -205,8 +185,9 @@ class HybridAKT(nn.Module):
             nn.Linear(d, d),
         )
 
-        # 2. Interaction encoder (post-attempt signals: strictly for history tau < t)
-        outcome_in = 2 + cfg.aux_dim * 2
+        # 2. Interaction encoder (post-attempt signals: score, passed, aux, aux_mask)
+        # Only ever fed into history keys/values (tau < t), NEVER into target queries!
+        outcome_in = 2 + cfg.aux_dim * 2  # [score, passed, aux..., aux_mask...]
         self.outcome_proj = nn.Sequential(
             nn.Linear(outcome_in, d),
             nn.LayerNorm(d),
@@ -215,32 +196,26 @@ class HybridAKT(nn.Module):
             nn.Linear(d, d),
         )
 
-        # 3. AKT 3-module backbone
+        # 3. AKT 3-module backbone: Question Encoder, Interaction Encoder, Knowledge Retriever
         self.q_blocks = nn.ModuleList([AKTBlock(d, cfg.n_heads, cfg.dropout) for _ in range(cfg.n_layers)])
         self.y_blocks = nn.ModuleList([AKTBlock(d, cfg.n_heads, cfg.dropout) for _ in range(cfg.n_layers)])
         self.retriever = AKTBlock(d, cfg.n_heads, cfg.dropout)
 
-        # 4. Readiness prediction head(s) — Safeguard 2b: Per-domain readout heads
-        self.use_multi_domain_heads = cfg.num_domains > 1 and cfg.use_domain_heads
-        if self.use_multi_domain_heads:
-            self.head = None
-            self.domain_heads = nn.ModuleList(
-                [_make_prediction_head(d, cfg.dropout) for _ in range(cfg.num_domains)]
-            )
-        else:
-            self.head = _make_prediction_head(d, cfg.dropout)
-            self.domain_heads = None
-
-    @staticmethod
-    def is_shared_param(name: str) -> bool:
-        """Identify shared temporal backbone parameters protected by PCGrad."""
-        return name.startswith(SHARED_BACKBONE_PREFIXES)
+        # 4. Readiness prediction head: [retrieved_knowledge_t, concept_rep_t] -> logit
+        self.head = nn.Sequential(
+            nn.LayerNorm(d * 2),
+            nn.Linear(d * 2, d),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(d, 1),
+        )
 
     def encode_concepts(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """Build pre-attempt concept representation (safe for step t queries)."""
         id_rep = self.id_emb(batch["concept_idx"])
         gran_rep = self.gran_emb(batch["gran_idx"])
 
+        # Masked structural representation (zeroed automatically when struct_mask is all 0)
         struct_in = torch.cat([batch["struct"], batch["struct_mask"]], dim=-1)
         has_struct = (batch["struct_mask"].sum(dim=-1, keepdim=True) > 0).to(struct_in.dtype)
         struct_rep = self.struct_proj(struct_in) * has_struct
@@ -250,7 +225,7 @@ class HybridAKT(nn.Module):
             if self.training and self.cfg.text_noise_std > 0.0:
                 t_emb = t_emb + torch.randn_like(t_emb) * self.cfg.text_noise_std
             text_rep = self.text_drop(self.text_norm(self.text_proj(t_emb)))
-            h_txt = batch["has_text"].unsqueeze(-1)
+            h_txt = batch["has_text"].unsqueeze(-1)  # (B, L, 1)
             known_concept = (batch["concept_idx"] != UNK_IDX) & (batch["concept_idx"] != PAD_IDX)
             residual_mask = known_concept.unsqueeze(-1).to(id_rep.dtype)
             if self.training and self.cfg.concept_id_dropout > 0.0:
@@ -262,17 +237,19 @@ class HybridAKT(nn.Module):
             base_concept = id_rep
 
         time_rep = self.time_proj(batch["log_delta_t"].unsqueeze(-1))
-        rep = base_concept + struct_rep + gran_rep + time_rep
-
-        if self.domain_emb is not None and "domain_idx" in batch:
-            d_rep = self.domain_emb(batch["domain_idx"]).unsqueeze(1)  # (B, 1, d)
-            rep = rep + d_rep
-        return rep
+        return base_concept + struct_rep + gran_rep + time_rep
 
     def forward(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
-        valid_mask = batch["valid_mask"]
-        c_rep = self.encode_concepts(batch)
+        """
+        Returns:
+            logits: (B, L) unnormalized readiness logits for each step t.
+        """
+        valid_mask = batch["valid_mask"]  # (B, L) bool
 
+        # Pre-attempt concept representation (safe for step t)
+        c_rep = self.encode_concepts(batch)  # (B, L, d)
+
+        # Post-attempt interaction representation (strictly for history tau < t)
         outcome_in = torch.cat(
             [
                 batch["score"].unsqueeze(-1),
@@ -284,27 +261,20 @@ class HybridAKT(nn.Module):
         )
         y_rep = c_rep + self.outcome_proj(outcome_in)
 
+        # Question encoder (causal self-attention over tau <= t)
         q_enc = c_rep
         for blk in self.q_blocks:
             q_enc = blk(q_enc, q_enc, q_enc, key_valid_mask=valid_mask, strict_causal=False)
 
+        # Interaction encoder (causal self-attention over tau <= t)
         y_enc = y_rep
         for blk in self.y_blocks:
             y_enc = blk(y_enc, y_enc, y_enc, key_valid_mask=valid_mask, strict_causal=False)
 
-        h_state = self.retriever(q_enc, q_enc, y_enc, key_valid_mask=valid_mask, strict_causal=True)
-        feat = torch.cat([h_state, c_rep], dim=-1)
+        # Knowledge retriever: query=q_enc[t], key=q_enc[tau], value=y_enc[tau], strictly tau < t
+        h_state = self.retriever(
+            q_enc, q_enc, y_enc, key_valid_mask=valid_mask, strict_causal=True
+        )
 
-        if self.use_multi_domain_heads and self.domain_heads is not None:
-            d_idx = batch["domain_idx"]
-            first_d = int(d_idx[0].item())
-            if bool((d_idx == first_d).all()):
-                return self.domain_heads[first_d](feat).squeeze(-1)
-            logits = feat.new_empty(feat.size(0), feat.size(1))
-            for d_val in torch.unique(d_idx).tolist():
-                sel = d_idx == d_val
-                logits[sel] = self.domain_heads[int(d_val)](feat[sel]).squeeze(-1)
-            return logits
-
-        assert self.head is not None
-        return self.head(feat).squeeze(-1)
+        logits = self.head(torch.cat([h_state, c_rep], dim=-1)).squeeze(-1)  # (B, L)
+        return logits

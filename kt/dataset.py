@@ -1,14 +1,14 @@
+
 from __future__ import annotations
 
 import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
-from sklearn.model_selection import KFold, StratifiedKFold
 from torch.utils.data import Dataset
 
 from adapters.schema import (
@@ -34,13 +34,9 @@ class DatasetStats:
     struct_std: List[float]
     log_delta_mean: float = 0.0
     log_delta_std: float = 1.0
-    domain_idx: int = 0
-    vocab_size: Optional[int] = None
 
     @property
     def num_concepts(self) -> int:
-        if self.vocab_size is not None:
-            return int(self.vocab_size)
         return len(self.concept_to_idx) + 2  # +PAD, +UNK
 
     def save(self, path: str | Path) -> Path:
@@ -76,15 +72,10 @@ def _train_log_time_gaps(events: List[CanonicalEvent]) -> np.ndarray:
     return np.asarray(gaps, dtype=np.float32)
 
 
-def fit_train_stats(
-    train_events: List[CanonicalEvent],
-    concept_offset: int = 2,
-    domain_idx: int = 0,
-    vocab_size: Optional[int] = None,
-) -> DatasetStats:
+def fit_train_stats(train_events: List[CanonicalEvent]) -> DatasetStats:
     """Fit concept vocabulary and per-feature z-score stats strictly on train."""
     seen_concepts = sorted({e.concept_id for e in train_events})
-    concept_to_idx = {cid: i + concept_offset for i, cid in enumerate(seen_concepts)}
+    concept_to_idx = {cid: i + 2 for i, cid in enumerate(seen_concepts)}
 
     aux_dim = len(AUX_FEATURE_NAMES)
     struct_dim = len(STRUCT_FEATURE_NAMES)
@@ -123,8 +114,6 @@ def fit_train_stats(
         struct_std=struct_std,
         log_delta_mean=log_delta_mean,
         log_delta_std=log_delta_std,
-        domain_idx=domain_idx,
-        vocab_size=vocab_size,
     )
 
 
@@ -144,7 +133,6 @@ class KTSequenceDataset(Dataset):
         eval_cold_only: bool = False,
         stride: Optional[int] = None,
         mask_overlap_prefix: bool = False,
-        domain_idx: Optional[int] = None,
     ) -> None:
         self.stats = stats
         self.emb_cache = emb_cache
@@ -153,7 +141,6 @@ class KTSequenceDataset(Dataset):
         if not 1 <= self.stride <= max_len:
             raise ValueError("stride must be between 1 and max_len")
         self.mask_overlap_prefix = mask_overlap_prefix
-        self.domain_idx = int(stats.domain_idx if domain_idx is None else domain_idx)
         self.emb_dim = emb_cache.dim
         self.aux_dim = len(AUX_FEATURE_NAMES)
         self.struct_dim = len(STRUCT_FEATURE_NAMES)
@@ -205,6 +192,7 @@ class KTSequenceDataset(Dataset):
         raw_deltas = self.window_deltas[idx]
         window_start = self.window_starts[idx]
         L = self.max_len
+        n = len(chunk)
 
         concept_idx = np.full(L, PAD_IDX, dtype=np.int64)
         text_emb = np.zeros((L, self.emb_dim), dtype=np.float32)
@@ -271,40 +259,7 @@ class KTSequenceDataset(Dataset):
             "passed": torch.from_numpy(passed),
             "valid_mask": torch.from_numpy(valid_mask),
             "eval_mask": torch.from_numpy(eval_mask),
-            "domain_idx": torch.tensor(self.domain_idx, dtype=torch.long),
         }
-
-
-def _build_splits_from_events(
-    train_events: List[CanonicalEvent],
-    val_events: List[CanonicalEvent],
-    test_seen_events: List[CanonicalEvent],
-    test_cold_events: List[CanonicalEvent],
-    stats: DatasetStats,
-    emb_cache: EmbeddingCache,
-    cold_concepts: Set[str],
-    max_len: int = 200,
-    stride: Optional[int] = None,
-) -> Dict[str, KTSequenceDataset]:
-    return {
-        "train": KTSequenceDataset(train_events, stats, emb_cache, max_len=max_len, stride=stride),
-        "val": KTSequenceDataset(
-            val_events, stats, emb_cache, max_len=max_len, stride=stride, mask_overlap_prefix=True
-        ),
-        "test_seen": KTSequenceDataset(
-            test_seen_events, stats, emb_cache, max_len=max_len, stride=stride, mask_overlap_prefix=True
-        ),
-        "test_cold_context": KTSequenceDataset(
-            test_cold_events,
-            stats,
-            emb_cache,
-            max_len=max_len,
-            cold_concepts=cold_concepts,
-            eval_cold_only=True,
-            stride=stride,
-            mask_overlap_prefix=True,
-        ),
-    }
 
 
 def load_dataset_splits(
@@ -312,7 +267,6 @@ def load_dataset_splits(
     dataset_name: str,
     max_len: int = 200,
     stride: Optional[int] = None,
-    stats: Optional[DatasetStats] = None,
 ) -> Tuple[Dict[str, KTSequenceDataset], DatasetStats, Set[str]]:
     """Load train/val/test_seen/test_cold_context datasets with shared train stats."""
     root = Path(root)
@@ -323,159 +277,21 @@ def load_dataset_splits(
     cold_concepts = set(json.loads((split_dir / "cold_concepts.json").read_text(encoding="utf-8")))
 
     train_events = load_events_jsonl(split_dir / "train.jsonl")
-    val_events = load_events_jsonl(split_dir / "val.jsonl")
-    test_seen_events = load_events_jsonl(split_dir / "test_seen.jsonl")
-    test_cold_events = load_events_jsonl(split_dir / "test_cold_context.jsonl")
+    stats = fit_train_stats(train_events)
 
-    fitted_stats = stats if stats is not None else fit_train_stats(train_events)
-    datasets = _build_splits_from_events(
-        train_events,
-        val_events,
-        test_seen_events,
-        test_cold_events,
-        fitted_stats,
-        emb_cache,
-        cold_concepts,
-        max_len=max_len,
-        stride=stride,
-    )
-    return datasets, fitted_stats, cold_concepts
-
-
-def load_kfold_splits(
-    root: str | Path,
-    dataset_name: str,
-    n_folds: int = 5,
-    max_len: int = 100,
-    stride: Optional[int] = None,
-    seed: int = 42,
-    pool_train_val: bool = True,
-) -> Tuple[List[Tuple[int, Dict[str, KTSequenceDataset], DatasetStats]], Set[str]]:
-    """
-    Build student-grouped K-Fold splits with zero student leakage and strictly held-out test sets.
-    Pools train.jsonl + val.jsonl by default so test_seen / test_cold_context remain untouched.
-    Fits DatasetStats strictly on each fold's training split.
-    """
-    root = Path(root)
-    split_dir = root / "data" / "processed" / "splits" / dataset_name
-    emb_dir = root / "data" / "processed" / "embeddings"
-
-    emb_cache = EmbeddingCache.load(emb_dir, name=dataset_name)
-    cold_concepts = set(json.loads((split_dir / "cold_concepts.json").read_text(encoding="utf-8")))
-
-    pool_events = load_events_jsonl(split_dir / "train.jsonl")
-    if pool_train_val:
-        pool_events = pool_events + load_events_jsonl(split_dir / "val.jsonl")
-    test_seen_events = load_events_jsonl(split_dir / "test_seen.jsonl")
-    test_cold_events = load_events_jsonl(split_dir / "test_cold_context.jsonl")
-
-    by_student: Dict[str, List[CanonicalEvent]] = {}
-    for e in pool_events:
-        by_student.setdefault(e.student_id, []).append(e)
-
-    student_ids = np.array(sorted(by_student.keys()))
-    if len(student_ids) < n_folds:
-        raise ValueError(f"Cannot run {n_folds}-fold CV with only {len(student_ids)} students.")
-
-    # Stratify students by binned mean pass rate when feasible
-    pass_rates = np.array([float(np.mean([e.passed for e in by_student[sid]])) for sid in student_ids])
-    n_bins = min(4, max(2, len(student_ids) // (n_folds * 2)))
-    quantiles = np.unique(np.quantile(pass_rates, np.linspace(0.0, 1.0, n_bins + 1)))
-    if len(quantiles) > 2:
-        bins = np.digitize(pass_rates, quantiles[1:-1], right=True)
-        _, counts = np.unique(bins, return_counts=True)
-        use_strat = bool(counts.min() >= n_folds)
-    else:
-        bins = np.zeros(len(student_ids), dtype=np.int64)
-        use_strat = False
-
-    if use_strat:
-        splitter = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
-        fold_iter = splitter.split(student_ids, bins)
-    else:
-        splitter = KFold(n_splits=n_folds, shuffle=True, random_state=seed)
-        fold_iter = splitter.split(student_ids)
-
-    folds: List[Tuple[int, Dict[str, KTSequenceDataset], DatasetStats]] = []
-    for fold_idx, (tr_idx, va_idx) in enumerate(fold_iter):
-        tr_sids = set(student_ids[tr_idx].tolist())
-        va_sids = set(student_ids[va_idx].tolist())
-        tr_events = [e for sid in sorted(tr_sids) for e in by_student[sid]]
-        va_events = [e for sid in sorted(va_sids) for e in by_student[sid]]
-
-        fold_stats = fit_train_stats(tr_events)
-        fold_splits = _build_splits_from_events(
-            tr_events,
-            va_events,
-            test_seen_events,
-            test_cold_events,
-            fold_stats,
+    datasets: Dict[str, KTSequenceDataset] = {
+        "train": KTSequenceDataset(train_events, stats, emb_cache, max_len=max_len, stride=stride),
+        "val": KTSequenceDataset(load_events_jsonl(split_dir / "val.jsonl"), stats, emb_cache, max_len=max_len, stride=stride, mask_overlap_prefix=True),
+        "test_seen": KTSequenceDataset(load_events_jsonl(split_dir / "test_seen.jsonl"), stats, emb_cache, max_len=max_len, stride=stride, mask_overlap_prefix=True),
+        "test_cold_context": KTSequenceDataset(
+            load_events_jsonl(split_dir / "test_cold_context.jsonl"),
+            stats,
             emb_cache,
-            cold_concepts,
             max_len=max_len,
+            cold_concepts=cold_concepts,
+            eval_cold_only=True,
             stride=stride,
-        )
-        folds.append((fold_idx, fold_splits, fold_stats))
-
-    return folds, cold_concepts
-
-
-def load_joint_dataset_splits(
-    root: str | Path,
-    dataset_names: Sequence[str] = ("assistments", "delfi22"),
-    max_lens: Optional[Dict[str, int]] = None,
-    strides: Optional[Dict[str, Optional[int]]] = None,
-) -> Tuple[
-    Dict[str, Dict[str, KTSequenceDataset]],
-    Dict[str, DatasetStats],
-    Dict[str, Set[str]],
-    int,
-]:
-    """
-    Safeguard 1: Fit per-domain feature z-score stats independently while assigning
-    disjoint, offset concept_id ranges inside a unified embedding vocabulary.
-    """
-    root = Path(root)
-    emb_dir = root / "data" / "processed" / "embeddings"
-    max_lens = max_lens or {}
-    strides = strides or {}
-
-    raw_cache: Dict[str, Tuple[List[CanonicalEvent], List[CanonicalEvent], List[CanonicalEvent], List[CanonicalEvent], Set[str], EmbeddingCache]] = {}
-    per_domain_stats: Dict[str, DatasetStats] = {}
-
-    next_offset = 2  # 0=PAD, 1=UNK
-    for domain_idx, ds in enumerate(dataset_names):
-        split_dir = root / "data" / "processed" / "splits" / ds
-        emb_cache = EmbeddingCache.load(emb_dir, name=ds)
-        cold_concepts = set(json.loads((split_dir / "cold_concepts.json").read_text(encoding="utf-8")))
-        train_events = load_events_jsonl(split_dir / "train.jsonl")
-        val_events = load_events_jsonl(split_dir / "val.jsonl")
-        test_seen_events = load_events_jsonl(split_dir / "test_seen.jsonl")
-        test_cold_events = load_events_jsonl(split_dir / "test_cold_context.jsonl")
-
-        stats = fit_train_stats(train_events, concept_offset=next_offset, domain_idx=domain_idx)
-        next_offset += len(stats.concept_to_idx)
-        per_domain_stats[ds] = stats
-        raw_cache[ds] = (train_events, val_events, test_seen_events, test_cold_events, cold_concepts, emb_cache)
-
-    total_vocab_size = next_offset
-    per_domain_splits: Dict[str, Dict[str, KTSequenceDataset]] = {}
-    per_domain_cold: Dict[str, Set[str]] = {}
-
-    for ds in dataset_names:
-        per_domain_stats[ds].vocab_size = total_vocab_size
-        tr_e, va_e, ts_e, tc_e, cold_concepts, emb_cache = raw_cache[ds]
-        per_domain_cold[ds] = cold_concepts
-        per_domain_splits[ds] = _build_splits_from_events(
-            tr_e,
-            va_e,
-            ts_e,
-            tc_e,
-            per_domain_stats[ds],
-            emb_cache,
-            cold_concepts,
-            max_len=max_lens.get(ds, 200),
-            stride=strides.get(ds, None),
-        )
-
-    return per_domain_splits, per_domain_stats, per_domain_cold, total_vocab_size
+            mask_overlap_prefix=True,
+        ),
+    }
+    return datasets, stats, cold_concepts
