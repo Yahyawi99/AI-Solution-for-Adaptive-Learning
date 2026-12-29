@@ -1,0 +1,113 @@
+{
+  "architecture": "full_semantic_akt_v5",
+  "best_epoch": 56,
+  "temperature": 1.06341,
+  "calib_bias": 0.0,
+  "num_parameters": 835116,
+  "num_id_parameters": 0,
+  "min_val_bce": 0.53569,
+  "val_bce_drift": 0.00011,
+  "model_config": {
+    "emb_dim": 384,
+    "d_model": 128,
+    "n_heads": 4,
+    "n_q_encoder_layers": 1,
+    "n_encoder_layers": 2,
+    "n_retriever_layers": 2,
+    "d_ff": 256,
+    "dropout": 0.25,
+    "emb_dropout": 0.15,
+    "emb_noise_std": 0.03,
+    "renorm_noisy_emb": true,
+    "aux_dim": 4,
+    "hist_dim": 4,
+    "use_monotonic_decay": true,
+    "use_time_decay": true,
+    "use_semantic_bias": true,
+    "use_semantic_gate": false,
+    "use_delta_t": true,
+    "use_sem_kernel_readout": true,
+    "use_semantic_diff_head": true,
+    "use_hist_skip": true
+  },
+  "train_config": {
+    "batch_size": 64,
+    "eval_batch_size": 128,
+    "epochs": 60,
+    "lr": 0.0004,
+    "min_lr": 1e-05,
+    "weight_decay": 0.03,
+    "sem_diff_weight_decay": 0.25,
+    "warmup_epochs": 3,
+    "grad_clip": 1.0,
+    "label_smoothing": 0.0,
+    "rdrop_alpha": 0.3,
+    "patience": 12,
+    "balance_sources": false,
+    "balance_power": 0.5,
+    "macro_early_stop": true,
+    "use_ema": true,
+    "ema_decay": 0.995,
+    "seed": 42,
+    "num_workers": 0,
+    "use_amp": true
+  },
+  "splits": {
+    "val": {
+      "auc": 0.76102,
+      "acc": 0.73041,
+      "bce": 0.5358,
+      "brier": 0.17941,
+      "rmse": 0.42357,
+      "ece_15": 0.01353,
+      "n": 31396
+    },
+    "test_seen": {
+      "auc": 0.77578,
+      "acc": 0.73567,
+      "bce": 0.53,
+      "brier": 0.17708,
+      "rmse": 0.42081,
+      "ece_15": 0.00771,
+      "n": 29577
+    },
+    "test_cold": {
+      "auc": 0.67356,
+      "acc": 0.72846,
+      "bce": 0.55707,
+      "brier": 0.18666,
+      "rmse": 0.43205,
+      "ece_15": 0.0287,
+      "n": 7417
+    }
+  },
+  "splits_calibrated": {
+    "val": {
+      "auc": 0.76102,
+      "acc": 0.73041,
+      "bce": 0.53539,
+      "brier": 0.17935,
+      "rmse": 0.4235,
+      "ece_15": 0.01143,
+      "n": 31396
+    },
+    "test_seen": {
+      "auc": 0.77578,
+      "acc": 0.73567,
+      "bce": 0.52978,
+      "brier": 0.17708,
+      "rmse": 0.42081,
+      "ece_15": 0.00909,
+      "n": 29577
+    },
+    "test_cold": {
+      "auc": 0.67356,
+      "acc": 0.72846,
+      "bce": 0.55685,
+      "brier": 0.1867,
+      "rmse": 0.43209,
+      "ece_15": 0.02952,
+      "n": 7417
+    }
+  }
+}

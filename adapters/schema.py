@@ -14,6 +14,8 @@ AUX_FEATURE_NAMES: Tuple[str, ...] = (
     "used_any_hint",     # binary 0.0 / 1.0
 )
 
+AUX_DIM: int = len(AUX_FEATURE_NAMES)
+
 VALID_GRANULARITIES: Tuple[str, ...] = ("item", "quiz", "section")
 
 _WS_RE = re.compile(r"\s+")

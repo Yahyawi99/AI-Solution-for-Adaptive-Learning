@@ -2,166 +2,259 @@ from __future__ import annotations
 
 import json
 import math
-from collections import defaultdict
-from dataclasses import asdict, dataclass
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from adapters.schema import AUX_FEATURE_NAMES, CanonicalEvent, load_events_jsonl
+from adapters.schema import CanonicalEvent, load_events_jsonl
 from embeddings.cache import EmbeddingCache
 
-NUM_AUX_FEATURES: int = len(AUX_FEATURE_NAMES)  # 4: attempt_count, log_duration_sec, log_hint_count, used_any_hint
-# Causal step-level history features visible BEFORE answering step t (zero leakage):
-# 0: log1p(prior_attempts_on_same_concept)
-# 1: log1p(steps_since_last_same_concept)  (0 if never seen before)
-# 2: has_seen_concept_before               (0.0 or 1.0)
-# 3: log1p(prior_correct_rate_on_concept)  (smoothed running prior accuracy on same concept, 0.5 if unseen)
-CAUSAL_HIST_DIM: int = 4
+NUM_AUX_FEATURES: int = 4   # (log1p(attempt_count), log_duration_sec, log_hint_count, used_any_hint)
+CAUSAL_HIST_DIM: int = 4    # (log1p(prior_cnt), log1p(gap_steps), has_seen_before, smoothed_prior_acc)
+MAX_DT_HOURS: float = 24.0 * 30.0  # Cap physical elapsed time between steps at 30 days (720 hours)
 
 
-def _transform_raw_aux(aux: Sequence[float], aux_mask: Sequence[int]) -> np.ndarray:
+def _scoped_concept_key(e: CanonicalEvent) -> str:
+    """Ensure concept IDs are uniquely namespaced by LMS source."""
+    cid = str(e.concept_id).strip()
+    prefix = f"{e.source}:"
+    return cid if cid.startswith(prefix) else f"{prefix}{cid}"
+
+
+def _scoped_item_key(e: CanonicalEvent) -> Optional[str]:
     """
-    Apply log1p to index 0 (attempt_count) while keeping indices 1..3 as stored:
-      0: log1p(attempt_count)
-      1: log_duration_sec
-      2: log_hint_count
-      3: used_any_hint
-    Unobserved entries are zeroed.
+    Extract optional item/problem ID from CanonicalEvent.meta (e.g. ASSISTments problem_id).
+    Used strictly for train-only metadata vocabularies (never fed to the neural model).
     """
-    arr = np.zeros(NUM_AUX_FEATURES, dtype=np.float32)
-    for j in range(NUM_AUX_FEATURES):
-        if int(aux_mask[j]) == 1:
-            val = float(aux[j])
-            arr[j] = math.log1p(max(0.0, val)) if j == 0 else val
-    return arr
+    meta = e.meta or {}
+    pid = meta.get("problem_id")
+    if pid is None or str(pid).strip() == "" or str(pid).strip().lower() == "nan":
+        pid = meta.get("item_id")
+    if pid is None or str(pid).strip() == "" or str(pid).strip().lower() == "nan":
+        return None
+    pid_s = str(pid).strip()
+    prefix = f"{e.source}:item:"
+    return pid_s if pid_s.startswith(prefix) else f"{prefix}{pid_s}"
 
 
-@dataclass
+def build_id_vocabs(
+    train_events: Sequence[CanonicalEvent],
+    min_concept_freq: int = 1,
+    min_item_freq: int = 3,
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """
+    Build deterministic train-only metadata vocabularies with index 0 reserved for <UNK>.
+    Kept strictly as metadata (e.g., for Symbolic AI cold-start flagging), never passed
+    as neural model inputs.
+    """
+    concept_counts: Counter[str] = Counter()
+    item_counts: Counter[str] = Counter()
+
+    for e in train_events:
+        concept_counts[_scoped_concept_key(e)] += 1
+        ik = _scoped_item_key(e)
+        if ik is not None:
+            item_counts[ik] += 1
+
+    concept_keys = sorted(k for k, c in concept_counts.items() if c >= min_concept_freq)
+    item_keys = sorted(k for k, c in item_counts.items() if c >= min_item_freq)
+
+    concept_vocab = {k: idx + 1 for idx, k in enumerate(concept_keys)}
+    item_vocab = {k: idx + 1 for idx, k in enumerate(item_keys)}
+    return concept_vocab, item_vocab
+
+
 class AuxNormalizer:
     """
-    Train-split-only standardization for the 4-dim behavioral aux vector.
-    Index 3 (used_any_hint) is kept binary [0, 1] without z-scoring so its
-    semantics remain identical across LMSs.
+    Train-only normalizer for the 4 universal behavioral features and causal log_delta_t.
+    - Index 0 (attempt_count): applies log1p before z-scoring (matches schema.py contract).
+    - Index 1 (log_duration_sec): z-scored.
+    - Index 2 (log_hint_count): z-scored.
+    - Index 3 (used_any_hint): kept raw binary (mean=0.0, std=1.0).
+    - Masked entries (aux_mask == 0) output strictly 0.0.
+    - Standardized outputs are clipped to [-6.0, 6.0] for cross-LMS stability.
     """
 
-    mean: List[float]
-    std: List[float]
+    def __init__(
+        self,
+        mean: np.ndarray,
+        std: np.ndarray,
+        dt_mean: float = 0.0,
+        dt_std: float = 1.0,
+        clip_value: float = 6.0,
+    ) -> None:
+        self.mean = np.asarray(mean, dtype=np.float32)
+        self.std = np.asarray(std, dtype=np.float32)
+        self.dt_mean = float(dt_mean)
+        self.dt_std = float(dt_std) if abs(float(dt_std)) >= 1e-6 else 1.0
+        self.clip_value = float(clip_value)
+
+    @staticmethod
+    def _prep_raw_value(idx: int, val: float) -> float:
+        v = float(val)
+        if not math.isfinite(v):
+            return 0.0
+        if idx == 0:
+            return math.log1p(max(0.0, v))
+        return v
 
     @classmethod
-    def fit(cls, events: Iterable[CanonicalEvent]) -> "AuxNormalizer":
-        sums = np.zeros(NUM_AUX_FEATURES, dtype=np.float64)
-        sq_sums = np.zeros(NUM_AUX_FEATURES, dtype=np.float64)
-        counts = np.zeros(NUM_AUX_FEATURES, dtype=np.float64)
+    def fit(cls, events: Sequence[CanonicalEvent], clip_value: float = 6.0) -> "AuxNormalizer":
+        vals: List[List[float]] = [[] for _ in range(NUM_AUX_FEATURES)]
+        by_student: Dict[str, List[CanonicalEvent]] = defaultdict(list)
 
         for e in events:
-            vals = _transform_raw_aux(e.aux, e.aux_mask)
-            for j in range(NUM_AUX_FEATURES):
-                if int(e.aux_mask[j]) == 1:
-                    sums[j] += float(vals[j])
-                    sq_sums[j] += float(vals[j]) ** 2
-                    counts[j] += 1.0
+            by_student[e.student_id].append(e)
+            for i in range(NUM_AUX_FEATURES):
+                if e.aux_mask[i] > 0:
+                    vals[i].append(cls._prep_raw_value(i, e.aux[i]))
 
-        mean = np.zeros(NUM_AUX_FEATURES, dtype=np.float64)
-        std = np.ones(NUM_AUX_FEATURES, dtype=np.float64)
-        for j in range(NUM_AUX_FEATURES):
-            if j == 3:  # keep binary used_any_hint in {0.0, 1.0}
-                mean[j] = 0.0
-                std[j] = 1.0
-            elif counts[j] > 1.0:
-                m = sums[j] / counts[j]
-                var = max(0.0, (sq_sums[j] / counts[j]) - m * m)
-                mean[j] = m
-                std[j] = max(math.sqrt(var), 1e-4)
-        return cls(mean=[float(x) for x in mean], std=[float(x) for x in std])
+        mean = np.zeros(NUM_AUX_FEATURES, dtype=np.float32)
+        std = np.ones(NUM_AUX_FEATURES, dtype=np.float32)
+        for i in range(NUM_AUX_FEATURES):
+            if i == 3:
+                mean[i] = 0.0
+                std[i] = 1.0
+                continue
+            if vals[i]:
+                arr = np.asarray(vals[i], dtype=np.float64)
+                m = float(arr.mean())
+                s = float(arr.std())
+                mean[i] = m
+                std[i] = s if s >= 1e-6 else 1.0
+
+        dt_vals: List[float] = []
+        for seq in by_student.values():
+            if len(seq) < 2:
+                continue
+            seq_sorted = sorted(seq, key=lambda ev: ev.timestamp)
+            for t in range(1, len(seq_sorted)):
+                dt = max(0.0, float(seq_sorted[t].timestamp - seq_sorted[t - 1].timestamp))
+                if math.isfinite(dt):
+                    dt_vals.append(math.log1p(dt))
+
+        if dt_vals:
+            dt_arr = np.asarray(dt_vals, dtype=np.float64)
+            dt_mean = float(dt_arr.mean())
+            dt_std = float(dt_arr.std())
+            dt_std = dt_std if dt_std >= 1e-6 else 1.0
+        else:
+            dt_mean, dt_std = 0.0, 1.0
+
+        return cls(mean=mean, std=std, dt_mean=dt_mean, dt_std=dt_std, clip_value=clip_value)
 
     def transform(self, aux: Sequence[float], aux_mask: Sequence[int]) -> np.ndarray:
-        raw = _transform_raw_aux(aux, aux_mask)
         out = np.zeros(NUM_AUX_FEATURES, dtype=np.float32)
-        for j in range(NUM_AUX_FEATURES):
-            if int(aux_mask[j]) == 1:
-                out[j] = float(np.clip((raw[j] - self.mean[j]) / self.std[j], -6.0, 6.0))
+        for i in range(NUM_AUX_FEATURES):
+            if aux_mask[i] <= 0:
+                out[i] = 0.0
+                continue
+            v = self._prep_raw_value(i, aux[i])
+            if i == 3:
+                out[i] = float(np.clip(v, 0.0, 1.0))
+            else:
+                z = (v - float(self.mean[i])) / float(self.std[i])
+                out[i] = float(np.clip(z, -self.clip_value, self.clip_value))
         return out
 
-    def to_dict(self) -> Dict[str, List[float]]:
-        return {"mean": list(self.mean), "std": list(self.std)}
+    def transform_dt(self, raw_log_dt: float) -> float:
+        if not math.isfinite(raw_log_dt):
+            return 0.0
+        z = (float(raw_log_dt) - self.dt_mean) / self.dt_std
+        return float(np.clip(z, -self.clip_value, self.clip_value))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mean": [float(x) for x in self.mean],
+            "std": [float(x) for x in self.std],
+            "dt_mean": float(self.dt_mean),
+            "dt_std": float(self.dt_std),
+            "clip_value": float(self.clip_value),
+        }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, List[float]]) -> "AuxNormalizer":
-        return cls(mean=[float(x) for x in d["mean"]], std=[float(x) for x in d["std"]])
+    def from_dict(cls, d: Dict[str, Any]) -> "AuxNormalizer":
+        return cls(
+            mean=np.asarray(d["mean"], dtype=np.float32),
+            std=np.asarray(d["std"], dtype=np.float32),
+            dt_mean=float(d.get("dt_mean", 0.0)),
+            dt_std=float(d.get("dt_std", 1.0)),
+            clip_value=float(d.get("clip_value", 6.0)),
+        )
 
 
-def _compute_causal_concept_history(events: List[CanonicalEvent]) -> np.ndarray:
+def _compute_causal_concept_history(seq: Sequence[CanonicalEvent]) -> np.ndarray:
     """
-    Compute strictly causal (t-only-sees-<t) per-concept history features for a student's
-    chronologically ordered event sequence. Uses normalized concept_text (lowercased)
-    so it works identically for warm and cold concepts across LMSs.
+    Compute 4 strictly causal per-concept history features at each step t:
+      0: log1p(prior_attempts_on_same_concept_text)
+      1: log1p(steps_since_last_seen_same_concept_text)   (0.0 if unseen)
+      2: has_seen_concept_before                          (0.0 or 1.0)
+      3: Laplace-smoothed prior accuracy                  (0.5 if unseen)
     """
-    n = len(events)
-    feats = np.zeros((n, CAUSAL_HIST_DIM), dtype=np.float32)
-    prior_cnt: Dict[str, int] = defaultdict(int)
-    prior_correct: Dict[str, float] = defaultdict(float)
-    last_idx: Dict[str, int] = {}
+    n = len(seq)
+    hist = np.zeros((n, CAUSAL_HIST_DIM), dtype=np.float32)
+    counts: Dict[str, int] = {}
+    correct_sums: Dict[str, float] = {}
+    last_step: Dict[str, int] = {}
 
-    for t, e in enumerate(events):
+    for t, e in enumerate(seq):
         key = e.concept_text.strip().lower()
-        cnt = prior_cnt[key]
+        cnt = counts.get(key, 0)
         if cnt > 0:
-            feats[t, 0] = math.log1p(float(cnt))
-            feats[t, 1] = math.log1p(float(t - last_idx[key]))
-            feats[t, 2] = 1.0
-            # Laplace-smoothed prior accuracy on this concept before step t
-            feats[t, 3] = (prior_correct[key] + 0.5) / (float(cnt) + 1.0)
+            hist[t, 0] = math.log1p(cnt)
+            hist[t, 1] = math.log1p(max(0, t - last_step[key]))
+            hist[t, 2] = 1.0
+            hist[t, 3] = (correct_sums[key] + 1.0) / (cnt + 2.0)
         else:
-            feats[t, 0] = 0.0
-            feats[t, 1] = 0.0
-            feats[t, 2] = 0.0
-            feats[t, 3] = 0.5
+            hist[t, 0] = 0.0
+            hist[t, 1] = 0.0
+            hist[t, 2] = 0.0
+            hist[t, 3] = 0.5
 
-        # Update AFTER recording features for step t (strict causality)
-        prior_cnt[key] = cnt + 1
-        prior_correct[key] += float(e.score)
-        last_idx[key] = t
+        counts[key] = cnt + 1
+        correct_sums[key] = correct_sums.get(key, 0.0) + float(e.score)
+        last_step[key] = t
 
-    return feats
+    return hist
 
 
 class KTSequenceDataset(Dataset):
     """
-    Domain-agnostic Knowledge Tracing sequence dataset.
-
-    Every window item contains ONLY domain-agnostic tensors:
-      - q_emb:       [L, emb_dim]   MiniLM unit-norm concept embedding for step t
-      - y:           [L]            Binary correctness label at step t (0.0 / 1.0)
-      - aux:         [L, 4]         Standardized behavioral features at step t
-      - aux_mask:    [L, 4]         Observation mask for behavioral features at step t
-      - hist_feats:  [L, 4]         Strictly causal concept-history features known BEFORE step t
-      - pad_mask:    [L]            1.0 for real event, 0.0 for right-padding
-      - eval_mask:   [L]            1.0 for steps that should contribute to loss/metrics
-      - source_idx:  int            Metadata ONLY (0=assistments, 1=junyi, ...) for post-hoc reporting;
-                                    NEVER passed into the model forward pass.
-
-    Note on causality:
-      `y[t]`, `aux[t]`, and `aux_mask[t]` belong to the outcome of step t.
-      `DomainAgnosticSemanticAKT` shifts `(q_emb, y, aux, aux_mask)` right by 1 step
-      internally so predicting `y[t]` only sees outcomes from `0 .. t-1`.
+    Pure-semantic windowed Knowledge Tracing dataset (100% ID-free tensors, v5).
+    Emits:
+      - `q_emb`: frozen unit-norm semantic concept embeddings
+      - `y`, `aux`, `aux_mask`, `hist_feats`, `pad_mask`, `eval_mask`
+      - `log_delta_t`: standardized log1p(dt_sec) for temporal MLP features
+      - `dt_hours`: raw physical elapsed time in hours (capped at 30 days) for
+        physically true, domain-invariant continuous forgetting decay
+    Keeps `concept_vocab` and `item_vocab` strictly as lightweight read-only metadata.
     """
 
-    SOURCE_TO_IDX: Dict[str, int] = {"assistments": 0, "junyi": 1}
+    SOURCE_TO_IDX: Dict[str, int] = {
+        "assistments": 0,
+        "junyi": 1,
+        "uh2c": 2,
+    }
 
     def __init__(
         self,
         windows: List[Dict[str, Any]],
         emb_matrix: np.ndarray,
-        max_len: int = 200,
+        max_len: int,
+        concept_vocab: Optional[Dict[str, int]] = None,
+        item_vocab: Optional[Dict[str, int]] = None,
     ) -> None:
         self.windows = windows
-        self.emb_matrix = np.asarray(emb_matrix, dtype=np.float32)  # [V_unique_texts, emb_dim]
-        self.emb_dim = int(self.emb_matrix.shape[1]) if self.emb_matrix.ndim == 2 else 384
+        self.emb_matrix = np.asarray(emb_matrix, dtype=np.float32)
         self.max_len = int(max_len)
+        self.emb_dim = int(self.emb_matrix.shape[1]) if self.emb_matrix.ndim == 2 else 384
+        self.concept_vocab = dict(concept_vocab) if concept_vocab is not None else {}
+        self.item_vocab = dict(item_vocab) if item_vocab is not None else {}
+        self.has_dt_hours = bool(windows and ("dt_hours" in windows[0]))
 
     def __len__(self) -> int:
         return len(self.windows)
@@ -176,6 +269,7 @@ class KTSequenceDataset(Dataset):
         aux = np.zeros((L, NUM_AUX_FEATURES), dtype=np.float32)
         aux_mask = np.zeros((L, NUM_AUX_FEATURES), dtype=np.float32)
         hist_feats = np.zeros((L, CAUSAL_HIST_DIM), dtype=np.float32)
+        log_dt = np.zeros(L, dtype=np.float32)
         pad_mask = np.zeros(L, dtype=np.float32)
         eval_mask = np.zeros(L, dtype=np.float32)
 
@@ -184,40 +278,53 @@ class KTSequenceDataset(Dataset):
         aux[:seq_len] = w["aux"]
         aux_mask[:seq_len] = w["aux_mask"]
         hist_feats[:seq_len] = w["hist_feats"]
+        if "log_delta_t" in w:
+            log_dt[:seq_len] = w["log_delta_t"]
         pad_mask[:seq_len] = 1.0
         eval_mask[:seq_len] = w["eval_mask"]
 
-        return {
+        item: Dict[str, torch.Tensor] = {
             "q_emb": torch.from_numpy(q_emb),
             "y": torch.from_numpy(y),
             "aux": torch.from_numpy(aux),
             "aux_mask": torch.from_numpy(aux_mask),
             "hist_feats": torch.from_numpy(hist_feats),
+            "log_delta_t": torch.from_numpy(log_dt),
             "pad_mask": torch.from_numpy(pad_mask),
             "eval_mask": torch.from_numpy(eval_mask),
             "source_idx": torch.tensor(int(w["source_idx"]), dtype=torch.long),
         }
+        if self.has_dt_hours:
+            dt_hours = np.zeros(L, dtype=np.float32)
+            if "dt_hours" in w:
+                dt_hours[:seq_len] = w["dt_hours"]
+            item["dt_hours"] = torch.from_numpy(dt_hours)
+        return item
 
     def summary(self) -> Dict[str, Any]:
-        total_steps = sum(len(w["y"]) for w in self.windows)
-        eval_steps = int(sum(float(w["eval_mask"].sum()) for w in self.windows))
-        pos_eval = float(sum(float((w["y"] * w["eval_mask"]).sum()) for w in self.windows))
+        eval_steps = 0
+        eval_pos = 0.0
         by_src: Dict[int, int] = defaultdict(int)
+
         for w in self.windows:
+            m = np.asarray(w["eval_mask"]) > 0.5
+            cnt = int(m.sum())
+            eval_steps += cnt
+            if cnt > 0:
+                eval_pos += float(np.asarray(w["y"])[m].sum())
             by_src[int(w["source_idx"])] += 1
+
         return {
             "num_windows": len(self.windows),
-            "total_steps": total_steps,
             "eval_steps": eval_steps,
-            "eval_pos_rate": round(pos_eval / max(eval_steps, 1), 4),
-            "windows_by_source_idx": dict(by_src),
-            "max_len": self.max_len,
-            "emb_dim": self.emb_dim,
+            "eval_pos_rate": round(eval_pos / eval_steps, 4) if eval_steps > 0 else 0.0,
+            "windows_by_source_idx": dict(sorted(by_src.items())),
+            "has_dt_hours": self.has_dt_hours,
         }
 
 
 def build_sequence_dataset(
-    events: List[CanonicalEvent],
+    events: Sequence[CanonicalEvent],
     emb_cache: EmbeddingCache,
     normalizer: AuxNormalizer,
     max_len: int = 200,
@@ -225,24 +332,14 @@ def build_sequence_dataset(
     is_train: bool = True,
     target_concept_ids: Optional[Set[str]] = None,
     min_eval_steps_in_window: int = 1,
+    concept_vocab: Optional[Dict[str, int]] = None,
+    item_vocab: Optional[Dict[str, int]] = None,
 ) -> KTSequenceDataset:
     """
-    Group events by student, sort chronologically, and slice into fixed-length windows.
-
-    Anti-double-counting rule for evaluation (`is_train=False`):
-      When a student sequence is longer than `max_len`, windows slide by `stride` so later
-      events still receive warm context of length `max_len - stride`, while `eval_mask` is
-      set to 1.0 ONLY on the newly covered non-overlapping tail `[overlap:]` of each window.
-      This guarantees every evaluation event is scored **exactly once** with maximum warm context.
-
-    Cold-start evaluation (`target_concept_ids` provided):
-      Full student history (warm + cold events) stays in context, while `eval_mask` is 1.0
-      ONLY on steps where `event.concept_id in target_concept_ids`.
+    Convert canonical events into a pure-semantic windowed KTSequenceDataset (v5).
+    Stores both standardized `log_delta_t` and physical elapsed hours `dt_hours`
+    (capped at 30 days) for domain-invariant forgetting decay.
     """
-    if stride <= 0 or stride > max_len:
-        raise ValueError(f"stride must be in (0, max_len], got stride={stride}, max_len={max_len}.")
-
-    # Build compact local embedding lookup table (saves RAM and disk size)
     text_to_idx: Dict[str, int] = {}
     emb_rows: List[np.ndarray] = []
 
@@ -257,13 +354,14 @@ def build_sequence_dataset(
         seq = sorted(by_student[sid], key=lambda ev: ev.timestamp)
         n = len(seq)
         if n < 2 and target_concept_ids is None:
-            # Need at least 2 steps to have a non-trivial history -> next-step pair
             continue
 
         emb_idx_arr = np.empty(n, dtype=np.int32)
         y_arr = np.empty(n, dtype=np.float32)
         aux_arr = np.empty((n, NUM_AUX_FEATURES), dtype=np.float32)
         aux_mask_arr = np.empty((n, NUM_AUX_FEATURES), dtype=np.float32)
+        log_dt_arr = np.zeros(n, dtype=np.float32)
+        dt_hours_arr = np.zeros(n, dtype=np.float32)
         target_arr = np.ones(n, dtype=np.float32)
 
         for t, e in enumerate(seq):
@@ -275,16 +373,22 @@ def build_sequence_dataset(
             y_arr[t] = float(e.score)
             aux_arr[t] = normalizer.transform(e.aux, e.aux_mask)
             aux_mask_arr[t] = np.asarray(e.aux_mask, dtype=np.float32)
+
+            if t > 0:
+                dt = max(0.0, float(e.timestamp - seq[t - 1].timestamp))
+                if math.isfinite(dt):
+                    raw_log_dt = math.log1p(dt)
+                    log_dt_arr[t] = normalizer.transform_dt(raw_log_dt)
+                    dt_hours_arr[t] = min(dt / 3600.0, MAX_DT_HOURS)
+
             if target_concept_ids is not None:
-                target_arr[t] = 1.0 if e.concept_id in target_concept_ids else 0.0
+                target_arr[t] = 1.0 if (e.concept_id in target_concept_ids) else 0.0
 
         hist_arr = _compute_causal_concept_history(seq)
         src_name = seq[0].source
         src_idx = source_map.get(src_name, len(source_map))
 
-        # Step 0 has no prior interaction history; exclude step 0 from loss/eval on warm splits
-        # (for cold-start splits, keep target_arr as-is if a cold concept appears at step > 0,
-        # and still mask step 0 since there is zero student history at t=0)
+        # Step 0 has zero student history; exclude from loss/eval
         target_arr[0] = 0.0
 
         start = 0
@@ -294,11 +398,13 @@ def build_sequence_dataset(
             w_eval = target_arr[start:end].copy()
 
             if not is_train and prev_end > start:
-                # Score only the newly covered suffix so no event is double-counted
                 overlap = prev_end - start
                 w_eval[:overlap] = 0.0
 
             if int(w_eval.sum()) >= min_eval_steps_in_window:
+                w_dt_hours = dt_hours_arr[start:end].copy()
+                # Window-local t=0 has no prior step inside the window
+                w_dt_hours[0] = 0.0
                 windows.append(
                     {
                         "emb_idx": emb_idx_arr[start:end],
@@ -306,6 +412,8 @@ def build_sequence_dataset(
                         "aux": aux_arr[start:end],
                         "aux_mask": aux_mask_arr[start:end],
                         "hist_feats": hist_arr[start:end],
+                        "log_delta_t": log_dt_arr[start:end],
+                        "dt_hours": w_dt_hours,
                         "eval_mask": w_eval,
                         "source_idx": src_idx,
                     }
@@ -321,7 +429,13 @@ def build_sequence_dataset(
         if emb_rows
         else np.zeros((0, emb_cache.dim), dtype=np.float32)
     )
-    return KTSequenceDataset(windows=windows, emb_matrix=emb_matrix, max_len=max_len)
+    return KTSequenceDataset(
+        windows=windows,
+        emb_matrix=emb_matrix,
+        max_len=max_len,
+        concept_vocab=concept_vocab,
+        item_vocab=item_vocab,
+    )
 
 
 def make_balanced_dataloader(
@@ -329,19 +443,27 @@ def make_balanced_dataloader(
     batch_size: int = 64,
     shuffle: bool = True,
     balance_sources: bool = False,
+    balance_power: float = 0.5,
     num_workers: int = 0,
     pin_memory: bool = False,
 ) -> DataLoader:
     """
-    Build a DataLoader. When `balance_sources=True` (for joint ASSISTments + Junyi training),
-    uses inverse-frequency WeightedRandomSampler so neither platform dominates gradient updates.
+    Build a DataLoader. When `balance_sources=True` (joint multi-LMS training),
+    uses softened inverse-frequency sampling `weight = count ** (-balance_power)`:
+      - `balance_power = 0.5` (default, N^-0.5): boosts smaller platforms without
+        harshly oversampling them or starving larger platforms.
+      - `balance_power = 1.0` (N^-1.0): strict 50/50 parity.
+      - `balance_power = 0.0`: natural proportional sampling.
     """
-    if balance_sources and len(dataset) > 0:
+    if balance_sources and balance_power > 0.0 and len(dataset) > 0:
         src_counts: Dict[int, int] = defaultdict(int)
         for w in dataset.windows:
             src_counts[int(w["source_idx"])] += 1
         if len(src_counts) > 1:
-            weights = [1.0 / float(src_counts[int(w["source_idx"])]) for w in dataset.windows]
+            weights = [
+                float(src_counts[int(w["source_idx"])]) ** (-float(balance_power))
+                for w in dataset.windows
+            ]
             sampler = WeightedRandomSampler(
                 weights=torch.DoubleTensor(weights),
                 num_samples=len(dataset),
@@ -371,13 +493,18 @@ def save_dataset_bundle(
     splits: Dict[str, KTSequenceDataset],
     normalizer: AuxNormalizer,
     meta: Dict[str, Any],
+    concept_vocab: Optional[Dict[str, int]] = None,
+    item_vocab: Optional[Dict[str, int]] = None,
 ) -> Path:
-    """Serialize prebuilt KTSequenceDatasets + train-fitted AuxNormalizer to a single .pt file."""
+    """Serialize prebuilt pure-semantic KTSequenceDatasets, AuxNormalizer, and metadata vocabs."""
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
+        "bundle_version": 5,
         "meta": meta,
         "normalizer": normalizer.to_dict(),
+        "concept_vocab": concept_vocab or {},
+        "item_vocab": item_vocab or {},
         "splits": {
             name: {
                 "windows": ds.windows,
@@ -394,18 +521,31 @@ def save_dataset_bundle(
 def load_dataset_bundle(
     bundle_path: str | Path,
 ) -> Tuple[Dict[str, KTSequenceDataset], AuxNormalizer, Dict[str, Any]]:
-    """Load prebuilt KTSequenceDatasets + AuxNormalizer from disk."""
+    """
+    Load prebuilt KTSequenceDatasets + AuxNormalizer.
+    Backward compatible with v4 and older bundles (missing `dt_hours` falls back
+    gracefully in `DomainAgnosticSemanticAKT`).
+    """
     payload = torch.load(Path(bundle_path), map_location="cpu", weights_only=False)
     normalizer = AuxNormalizer.from_dict(payload["normalizer"])
+    concept_vocab = dict(payload.get("concept_vocab", {}))
+    item_vocab = dict(payload.get("item_vocab", {}))
+
     splits = {
         name: KTSequenceDataset(
             windows=spec["windows"],
             emb_matrix=spec["emb_matrix"],
             max_len=int(spec["max_len"]),
+            concept_vocab=concept_vocab,
+            item_vocab=item_vocab,
         )
         for name, spec in payload["splits"].items()
     }
-    return splits, normalizer, dict(payload.get("meta", {}))
+    meta = dict(payload.get("meta", {}))
+    meta.setdefault("bundle_version", int(payload.get("bundle_version", 4)))
+    meta.setdefault("concept_vocab", concept_vocab)
+    meta.setdefault("item_vocab", item_vocab)
+    return splits, normalizer, meta
 
 
 def build_and_save_bundle(
@@ -417,10 +557,12 @@ def build_and_save_bundle(
     max_len: int = 200,
     train_stride: int = 100,
     eval_stride: int = 100,
+    min_concept_freq: int = 1,
+    min_item_freq: int = 3,
 ) -> Tuple[Dict[str, KTSequenceDataset], AuxNormalizer, Dict[str, Any]]:
     """
     End-to-end builder for single-LMS ("assistments" or "junyi") or joint
-    (["assistments", "junyi"]) training bundles.
+    (["assistments", "junyi"]) pure-semantic v5 training bundles.
     """
     splits_root = Path(splits_root)
     emb_dir = Path(emb_dir)
@@ -444,8 +586,13 @@ def build_and_save_bundle(
         if cold_json.exists():
             cold_concepts.update(json.loads(cold_json.read_text(encoding="utf-8")))
 
-    # Fit AuxNormalizer strictly on train split only (zero val/test leakage)
+    # Fit normalizer and metadata vocabs strictly on train split only (zero leakage)
     normalizer = AuxNormalizer.fit(raw_splits["train"])
+    concept_vocab, item_vocab = build_id_vocabs(
+        raw_splits["train"],
+        min_concept_freq=min_concept_freq,
+        min_item_freq=min_item_freq,
+    )
 
     built: Dict[str, KTSequenceDataset] = {
         "train": build_sequence_dataset(
@@ -455,6 +602,8 @@ def build_and_save_bundle(
             max_len=max_len,
             stride=train_stride,
             is_train=True,
+            concept_vocab=concept_vocab,
+            item_vocab=item_vocab,
         ),
         "val": build_sequence_dataset(
             raw_splits["val"],
@@ -463,6 +612,8 @@ def build_and_save_bundle(
             max_len=max_len,
             stride=eval_stride,
             is_train=False,
+            concept_vocab=concept_vocab,
+            item_vocab=item_vocab,
         ),
         "test_seen": build_sequence_dataset(
             raw_splits["test_seen"],
@@ -471,6 +622,8 @@ def build_and_save_bundle(
             max_len=max_len,
             stride=eval_stride,
             is_train=False,
+            concept_vocab=concept_vocab,
+            item_vocab=item_vocab,
         ),
         "test_cold": build_sequence_dataset(
             raw_splits["test_cold_context"],
@@ -480,17 +633,29 @@ def build_and_save_bundle(
             stride=eval_stride,
             is_train=False,
             target_concept_ids=cold_concepts,
+            concept_vocab=concept_vocab,
+            item_vocab=item_vocab,
         ),
     }
 
     meta = {
+        "bundle_version": 5,
         "datasets": names,
         "cache_name": cache_name,
         "max_len": max_len,
         "train_stride": train_stride,
         "eval_stride": eval_stride,
         "num_cold_concepts": len(cold_concepts),
+        "num_train_concepts": len(concept_vocab),
+        "num_train_items": len(item_vocab),
         "split_summaries": {k: v.summary() for k, v in built.items()},
     }
-    save_dataset_bundle(out_path, built, normalizer, meta)
+    save_dataset_bundle(
+        out_path,
+        built,
+        normalizer,
+        meta,
+        concept_vocab=concept_vocab,
+        item_vocab=item_vocab,
+    )
     return built, normalizer, meta
