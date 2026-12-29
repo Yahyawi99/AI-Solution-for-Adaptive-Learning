@@ -1,51 +1,56 @@
 from __future__ import annotations
 
-import copy
+import argparse
 import json
 import math
 import random
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 
-from kt.dataset import KTSequenceDataset, load_dataset_splits
-from kt.model import AKTConfig, HybridAKT
+from kt.dataset import (
+    AuxNormalizer,
+    KTSequenceDataset,
+    load_dataset_bundle,
+    make_balanced_dataloader,
+)
+from kt.model import DomainAgnosticSemanticAKT, ModelConfig
+
+IDX_TO_SOURCE: Dict[int, str] = {v: k for k, v in KTSequenceDataset.SOURCE_TO_IDX.items()}
 
 
 @dataclass
 class TrainConfig:
-    dataset_name: str
-    run_name: str
-    max_len: int = 200
+    """Training hyperparameters for DomainAgnosticSemanticAKT."""
+
     batch_size: int = 64
+    eval_batch_size: int = 128
     epochs: int = 30
     lr: float = 1e-3
-    weight_decay: float = 2e-2
+    min_lr: float = 1e-5
+    weight_decay: float = 1e-2
+    warmup_epochs: int = 2
     grad_clip: float = 1.0
+    label_smoothing: float = 0.0
     patience: int = 6
+    balance_sources: bool = True
     seed: int = 42
-    stride: Optional[int] = None
-    early_stop_metric: Literal["val_bce", "val_auc", "composite"] = "val_bce"
-    min_lr_ratio: float = 0.05
-    ema_decay: Optional[float] = 0.995
-    init_from_checkpoint: Optional[str] = None
-    # Model overrides
-    d_model: int = 128
-    n_heads: int = 4
-    n_layers: int = 2
-    dropout: float = 0.25
-    text_dropout: float = 0.35
-    text_noise_std: float = 0.02
-    residual_id_scale: float = 0.25
-    concept_id_dropout: float = 0.50
-    use_text_path: bool = True
+    num_workers: int = 0
+    use_amp: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TrainConfig":
+        return cls(**d)
 
 
 def seed_everything(seed: int) -> None:
@@ -56,344 +61,433 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def compute_metrics(
-    probs: np.ndarray,
-    scores: np.ndarray,
-    passed: np.ndarray,
-) -> Dict[str, float]:
-    """Compute BCE (vs score), ROC-AUC (vs passed), Brier (vs score), and Acc@0.5."""
-    if probs.size == 0:
-        return {"n": 0, "bce": float("nan"), "auc": float("nan"), "brier": float("nan"), "acc": float("nan")}
-
-    p = np.clip(probs.astype(np.float64), 1e-7, 1.0 - 1e-7)
-    y_score = scores.astype(np.float64)
-    y_bin = passed.astype(np.int64)
-
-    bce = float(-np.mean(y_score * np.log(p) + (1.0 - y_score) * np.log(1.0 - p)))
-    brier = float(np.mean((p - y_score) ** 2))
-    acc = float(np.mean((p >= 0.5).astype(np.int64) == y_bin))
-    auc = float(roc_auc_score(y_bin, p)) if len(np.unique(y_bin)) > 1 else float("nan")
-    return {"n": int(probs.size), "bce": bce, "auc": auc, "brier": brier, "acc": acc}
+def masked_bce_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    eval_mask: torch.Tensor,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    """Binary cross-entropy averaged strictly over steps where eval_mask > 0.5."""
+    if label_smoothing > 0.0:
+        targets = targets * (1.0 - label_smoothing) + 0.5 * label_smoothing
+    loss_per_step = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    mask = (eval_mask > 0.5).to(loss_per_step.dtype)
+    denom = mask.sum().clamp(min=1.0)
+    return (loss_per_step * mask).sum() / denom
 
 
-class TemperatureScaler(nn.Module):
-    """Single positive temperature optimized against validation logits only."""
+def _roc_auc_fallback(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    """Pure-NumPy ROC-AUC via Mann-Whitney U statistic (fallback if sklearn unavailable)."""
+    pos = y_true >= 0.5
+    n_pos = int(pos.sum())
+    n_neg = int(len(y_true) - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(y_prob, kind="mergesort")
+    sorted_probs = y_prob[order]
+    sorted_pos = pos[order]
+    # Average ranks for ties
+    ranks = np.empty(len(y_prob), dtype=np.float64)
+    i = 0
+    n = len(y_prob)
+    while i < n:
+        j = i + 1
+        while j < n and sorted_probs[j] == sorted_probs[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[i:j] = avg_rank
+        i = j
+    rank_sum_pos = ranks[sorted_pos].sum()
+    return float((rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.raw_temperature = nn.Parameter(torch.tensor(0.54132485))
 
-    @property
-    def temperature(self) -> torch.Tensor:
-        return F.softplus(self.raw_temperature) + 0.05
+def compute_binary_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> Dict[str, float]:
+    """Compute AUC, Accuracy, BCE (log-loss), RMSE, and count on binary predictions."""
+    n = int(len(y_true))
+    if n == 0:
+        return {"auc": float("nan"), "acc": float("nan"), "bce": float("nan"), "rmse": float("nan"), "n": 0}
 
-    def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        return logits / self.temperature
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_prob = np.clip(np.asarray(y_prob, dtype=np.float64), 1e-7, 1.0 - 1e-7)
 
-    def fit(self, logits: torch.Tensor, targets: torch.Tensor, max_iter: int = 50) -> float:
-        logits = logits.detach()
-        targets = targets.detach()
-        optimizer = torch.optim.LBFGS([self.raw_temperature], lr=0.1, max_iter=max_iter)
+    if len(np.unique(y_true >= 0.5)) < 2:
+        auc = float("nan")
+    else:
+        try:
+            from sklearn.metrics import roc_auc_score
+            auc = float(roc_auc_score((y_true >= 0.5).astype(np.int32), y_prob))
+        except Exception:
+            auc = _roc_auc_fallback(y_true, y_prob)
 
-        def closure() -> torch.Tensor:
-            optimizer.zero_grad()
-            loss = F.binary_cross_entropy_with_logits(self(logits), targets)
-            loss.backward()
-            return loss
-
-        optimizer.step(closure)
-        return float(self.temperature.detach().cpu())
+    preds = (y_prob >= 0.5).astype(np.float64)
+    acc = float(np.mean(preds == (y_true >= 0.5).astype(np.float64)))
+    bce = float(-np.mean(y_true * np.log(y_prob) + (1.0 - y_true) * np.log(1.0 - y_prob)))
+    rmse = float(np.sqrt(np.mean((y_true - y_prob) ** 2)))
+    return {
+        "auc": round(auc, 5) if not math.isnan(auc) else float("nan"),
+        "acc": round(acc, 5),
+        "bce": round(bce, 5),
+        "rmse": round(rmse, 5),
+        "n": n,
+    }
 
 
 @torch.no_grad()
 def evaluate_model(
     model: nn.Module,
-    loader: Optional[DataLoader],
+    loader: DataLoader,
     device: torch.device,
-    temperature: float = 1.0,
-) -> Dict[str, float]:
-    if loader is None or len(loader.dataset) == 0:
-        return {"n": 0, "bce": float("nan"), "auc": float("nan"), "brier": float("nan"), "acc": float("nan")}
-
+    per_source: bool = True,
+) -> Dict[str, Any]:
+    """
+    Evaluate model on a DataLoader. Never passes `source_idx` to the model;
+    uses it strictly for post-hoc per-LMS breakdown when multiple LMSs are present.
+    """
     model.eval()
-    all_probs, all_scores, all_passed = [], [], []
+    all_y: List[np.ndarray] = []
+    all_p: List[np.ndarray] = []
+    by_src_y: Dict[int, List[np.ndarray]] = {}
+    by_src_p: Dict[int, List[np.ndarray]] = {}
 
     for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
-        logits = model(batch)
-        mask = batch["eval_mask"]
-        if not mask.any():
-            continue
-        all_probs.append(torch.sigmoid(logits[mask] / temperature).cpu().numpy())
-        all_scores.append(batch["score"][mask].cpu().numpy())
-        all_passed.append(batch["passed"][mask].cpu().numpy())
+        q_emb = batch["q_emb"].to(device, non_blocking=True)
+        y = batch["y"].to(device, non_blocking=True)
+        aux = batch["aux"].to(device, non_blocking=True)
+        aux_mask = batch["aux_mask"].to(device, non_blocking=True)
+        hist_feats = batch["hist_feats"].to(device, non_blocking=True)
+        pad_mask = batch["pad_mask"].to(device, non_blocking=True)
+        eval_mask = batch["eval_mask"].to(device, non_blocking=True)
 
-    if not all_probs:
-        return {"n": 0, "bce": float("nan"), "auc": float("nan"), "brier": float("nan"), "acc": float("nan")}
+        logits = model(
+            q_emb=q_emb,
+            y=y,
+            aux=aux,
+            aux_mask=aux_mask,
+            hist_feats=hist_feats,
+            pad_mask=pad_mask,
+        )
+        probs = torch.sigmoid(logits)
 
-    return compute_metrics(
-        np.concatenate(all_probs),
-        np.concatenate(all_scores),
-        np.concatenate(all_passed),
-    )
+        mask_bool = eval_mask > 0.5
+        if mask_bool.any():
+            all_y.append(y[mask_bool].detach().cpu().numpy())
+            all_p.append(probs[mask_bool].detach().cpu().numpy())
+
+            if per_source and "source_idx" in batch:
+                src_ids = batch["source_idx"].cpu().numpy()
+                y_cpu = y.detach().cpu().numpy()
+                p_cpu = probs.detach().cpu().numpy()
+                m_cpu = mask_bool.detach().cpu().numpy()
+                for b_i, s_id in enumerate(src_ids):
+                    mb = m_cpu[b_i]
+                    if mb.any():
+                        by_src_y.setdefault(int(s_id), []).append(y_cpu[b_i][mb])
+                        by_src_p.setdefault(int(s_id), []).append(p_cpu[b_i][mb])
+
+    y_cat = np.concatenate(all_y, axis=0) if all_y else np.zeros((0,), dtype=np.float64)
+    p_cat = np.concatenate(all_p, axis=0) if all_p else np.zeros((0,), dtype=np.float64)
+    result: Dict[str, Any] = compute_binary_metrics(y_cat, p_cat)
+
+    if per_source and len(by_src_y) > 1:
+        breakdown: Dict[str, Dict[str, float]] = {}
+        for s_id in sorted(by_src_y.keys()):
+            s_name = IDX_TO_SOURCE.get(s_id, f"source_{s_id}")
+            breakdown[s_name] = compute_binary_metrics(
+                np.concatenate(by_src_y[s_id], axis=0),
+                np.concatenate(by_src_p[s_id], axis=0),
+            )
+        result["by_source"] = breakdown
+
+    return result
 
 
-def fit_temperature_scaler(
-    model: nn.Module,
-    loader: Optional[DataLoader],
-    device: torch.device,
-) -> float:
-    if loader is None or len(loader.dataset) == 0:
-        return 1.0
-    model.eval()
-    val_logits, val_targets = [], []
-    with torch.no_grad():
-        for batch in loader:
-            batch = {key: value.to(device) for key, value in batch.items()}
-            logits = model(batch)
-            mask = batch["eval_mask"]
-            if mask.any():
-                val_logits.append(logits[mask])
-                val_targets.append(batch["score"][mask])
-    if not val_logits:
-        return 1.0
-    scaler = TemperatureScaler().to(device)
-    return scaler.fit(torch.cat(val_logits), torch.cat(val_targets))
+def _build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_epochs: int,
+    warmup_epochs: int,
+    min_lr_ratio: float,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    def lr_lambda(epoch: int) -> float:
+        if warmup_epochs > 0 and epoch < warmup_epochs:
+            return float(epoch + 1) / float(warmup_epochs)
+        progress = float(epoch - warmup_epochs) / float(max(1, total_epochs - warmup_epochs))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
 
-def evaluate_constant_baseline(
+def train_kt_model(
     splits: Dict[str, KTSequenceDataset],
-) -> Dict[str, Dict[str, float]]:
-    """Predict the train-set mean score on every eval step (sanity floor)."""
-    train_scores = [
-        splits["train"][i]["score"][splits["train"][i]["eval_mask"]].numpy()
-        for i in range(len(splits["train"]))
-    ]
-    p_mean = float(np.concatenate(train_scores).mean())
-
-    results: Dict[str, Dict[str, float]] = {}
-    for split_name in ("val", "test_seen", "test_cold_context"):
-        dset = splits[split_name]
-        if len(dset) == 0:
-            results[split_name] = {"n": 0, "bce": float("nan"), "auc": float("nan"), "brier": float("nan"), "acc": float("nan")}
-            continue
-        scores = np.concatenate([dset[i]["score"][dset[i]["eval_mask"]].numpy() for i in range(len(dset))])
-        passed = np.concatenate([dset[i]["passed"][dset[i]["eval_mask"]].numpy() for i in range(len(dset))])
-        probs = np.full_like(scores, p_mean, dtype=np.float64)
-        results[split_name] = compute_metrics(probs, scores, passed)
-    return results
-
-
-def _build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
-    """Apply weight decay to linear/projection weights; exclude biases, LayerNorm, embeddings, decay_theta."""
-    decay_params, no_decay_params = [], []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if (
-            param.ndim < 2
-            or "norm" in name
-            or "bias" in name
-            or "emb" in name
-            or "decay_theta" in name
-        ):
-            no_decay_params.append(param)
-        else:
-            decay_params.append(param)
-    return torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
-        lr=lr,
-    )
-
-
-def train_and_evaluate(
-    root: str | Path,
-    cfg: TrainConfig,
-    device: Optional[torch.device] = None,
+    normalizer: AuxNormalizer,
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    out_dir: str | Path,
+    extra_eval_splits: Optional[Dict[str, KTSequenceDataset]] = None,
+    device: Optional[str] = None,
     verbose: bool = True,
-) -> Dict[str, object]:
-    root = Path(root)
-    seed_everything(cfg.seed)
-    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+) -> Dict[str, Any]:
+    """
+    Train DomainAgnosticSemanticAKT with early stopping on validation AUC,
+    save the best checkpoint, and run full test_seen / test_cold / extra evaluations.
+    """
+    seed_everything(train_cfg.seed)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
 
-    splits, stats, cold_concepts = load_dataset_splits(
-        root, cfg.dataset_name, max_len=cfg.max_len, stride=cfg.stride
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    use_amp = bool(train_cfg.use_amp and dev.type == "cuda")
+    pin_mem = dev.type == "cuda"
+
+    train_loader = make_balanced_dataloader(
+        splits["train"],
+        batch_size=train_cfg.batch_size,
+        shuffle=True,
+        balance_sources=train_cfg.balance_sources,
+        num_workers=train_cfg.num_workers,
+        pin_memory=pin_mem,
     )
+    eval_loaders: Dict[str, DataLoader] = {}
+    for split_name in ("val", "test_seen", "test_cold"):
+        if split_name in splits and len(splits[split_name]) > 0:
+            eval_loaders[split_name] = make_balanced_dataloader(
+                splits[split_name],
+                batch_size=train_cfg.eval_batch_size,
+                shuffle=False,
+                balance_sources=False,
+                num_workers=train_cfg.num_workers,
+                pin_memory=pin_mem,
+            )
+    if extra_eval_splits:
+        for name, ds in extra_eval_splits.items():
+            if len(ds) > 0:
+                eval_loaders[name] = make_balanced_dataloader(
+                    ds,
+                    batch_size=train_cfg.eval_batch_size,
+                    shuffle=False,
+                    balance_sources=False,
+                    num_workers=train_cfg.num_workers,
+                    pin_memory=pin_mem,
+                )
 
-    train_loader = DataLoader(splits["train"], batch_size=cfg.batch_size, shuffle=True, drop_last=False)
-    eval_loaders = {
-        name: DataLoader(splits[name], batch_size=cfg.batch_size, shuffle=False) if len(splits[name]) > 0 else None
-        for name in ("val", "test_seen", "test_cold_context")
-    }
-
-    model_cfg = AKTConfig(
-        num_concepts=stats.num_concepts,
-        emb_dim=splits["train"].emb_dim,
-        d_model=cfg.d_model,
-        n_heads=cfg.n_heads,
-        n_layers=cfg.n_layers,
-        dropout=cfg.dropout,
-        text_dropout=cfg.text_dropout,
-        text_noise_std=cfg.text_noise_std,
-        residual_id_scale=cfg.residual_id_scale,
-        concept_id_dropout=cfg.concept_id_dropout,
-        use_text_path=cfg.use_text_path,
+    model = DomainAgnosticSemanticAKT(model_cfg).to(dev)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=train_cfg.lr,
+        weight_decay=train_cfg.weight_decay,
     )
-    model = HybridAKT(model_cfg).to(device)
-    if cfg.init_from_checkpoint:
-        checkpoint = torch.load(cfg.init_from_checkpoint, map_location=device)
-        if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
-            checkpoint = checkpoint["state_dict"]
-        model_state = model.state_dict()
-        warm_start = {
-            name: value
-            for name, value in checkpoint.items()
-            if name.startswith(("q_blocks.", "y_blocks.", "retriever.", "outcome_proj."))
-            and name in model_state
-            and value.shape == model_state[name].shape
-        }
-        model.load_state_dict(warm_start, strict=False)
-    optimizer = _build_optimizer(model, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    ema_model = copy.deepcopy(model) if cfg.ema_decay is not None else None
-    if ema_model is not None:
-        ema_model.requires_grad_(False)
-        ema_model.eval()
-
-    def _update_ema() -> None:
-        if ema_model is None:
-            return
-        decay = cfg.ema_decay
-        with torch.no_grad():
-            for ema_param, param in zip(ema_model.parameters(), model.parameters()):
-                ema_param.lerp_(param, 1.0 - decay)
-            for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers()):
-                ema_buffer.copy_(buffer)
-
-    total_steps = max(1, cfg.epochs * len(train_loader))
-    warmup_steps = max(1, len(train_loader))
-
-    def _lr_lambda(step: int) -> float:
-        if step < warmup_steps:
-            return float(step + 1) / float(warmup_steps)
-        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-        return cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
-
-    best_val_bce = float("inf")
-    best_score = -float("inf")
-    best_epoch = 0
-    eval_model = ema_model if ema_model is not None else model
-    best_state = copy.deepcopy(eval_model.state_dict())
-    no_improve = 0
-    history: List[Dict[str, float]] = []
+    scheduler = _build_lr_scheduler(
+        optimizer,
+        total_epochs=train_cfg.epochs,
+        warmup_epochs=train_cfg.warmup_epochs,
+        min_lr_ratio=train_cfg.min_lr / max(train_cfg.lr, 1e-12),
+    )
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     if verbose:
-        print(f"\n>>> Training [{cfg.dataset_name} | {cfg.run_name}] on {device} "
-              f"(params={sum(p.numel() for p in model.parameters()):,})")
+        print(
+            f"Training DomainAgnosticSemanticAKT | params={model.count_parameters():,} | "
+            f"device={dev} | amp={use_amp} | train_windows={len(splits['train']):,}"
+        )
 
-    for epoch in range(1, cfg.epochs + 1):
+    best_score = -float("inf")
+    best_epoch = 0
+    best_val_metrics: Dict[str, Any] = {}
+    epochs_without_improve = 0
+    history: List[Dict[str, Any]] = []
+    ckpt_path = out_path / "best_model.pt"
+
+    for epoch in range(1, train_cfg.epochs + 1):
+        t0 = time.time()
         model.train()
-        total_loss = 0.0
-        total_steps_eval = 0
+        running_loss = 0.0
+        n_batches = 0
 
         for batch in train_loader:
-            batch = {k: v.to(device) for k, v in batch.items()}
+            q_emb = batch["q_emb"].to(dev, non_blocking=True)
+            y = batch["y"].to(dev, non_blocking=True)
+            aux = batch["aux"].to(dev, non_blocking=True)
+            aux_mask = batch["aux_mask"].to(dev, non_blocking=True)
+            hist_feats = batch["hist_feats"].to(dev, non_blocking=True)
+            pad_mask = batch["pad_mask"].to(dev, non_blocking=True)
+            eval_mask = batch["eval_mask"].to(dev, non_blocking=True)
+
             optimizer.zero_grad(set_to_none=True)
+            with torch.cuda.amp.autocast(enabled=use_amp):
+                logits = model(
+                    q_emb=q_emb,
+                    y=y,
+                    aux=aux,
+                    aux_mask=aux_mask,
+                    hist_feats=hist_feats,
+                    pad_mask=pad_mask,
+                )
+                loss = masked_bce_loss(
+                    logits=logits,
+                    targets=y,
+                    eval_mask=eval_mask,
+                    label_smoothing=train_cfg.label_smoothing,
+                )
 
-            logits = model(batch)
-            mask = batch["eval_mask"]
-            if not mask.any():
-                continue
+            scaler.scale(loss).backward()
+            if train_cfg.grad_clip > 0.0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
 
-            loss = F.binary_cross_entropy_with_logits(logits[mask], batch["score"][mask])
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            _update_ema()
+            running_loss += float(loss.detach().cpu().item())
+            n_batches += 1
 
-            n_step = int(mask.sum().item())
-            total_loss += loss.item() * n_step
-            total_steps_eval += n_step
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        scheduler.step()
 
-        train_bce = total_loss / max(1, total_steps_eval)
-        val_m = evaluate_model(eval_model, eval_loaders["val"], device)
-        history.append({"epoch": epoch, "train_bce": train_bce, "val_bce": val_m["bce"], "val_auc": val_m["auc"]})
+        train_loss = running_loss / max(1, n_batches)
+        val_metrics = (
+            evaluate_model(model, eval_loaders["val"], dev, per_source=True)
+            if "val" in eval_loaders
+            else {"auc": float("nan"), "acc": float("nan"), "bce": train_loss, "rmse": float("nan"), "n": 0}
+        )
+        elapsed = time.time() - t0
 
-        if cfg.early_stop_metric == "val_auc":
-            score = val_m["auc"]
-        elif cfg.early_stop_metric == "composite":
-            score = val_m["auc"] - 0.5 * val_m["bce"]
-        else:
-            score = -val_m["bce"]
-        if not math.isfinite(score):
-            score = -val_m["bce"] if math.isfinite(val_m["bce"]) else -float("inf")
-        improved = score > best_score + 1e-4
+        # Early stopping criterion: maximize val AUC (fallback to -val BCE if AUC is NaN)
+        val_auc = val_metrics.get("auc", float("nan"))
+        score = val_auc if not math.isnan(val_auc) else -float(val_metrics.get("bce", train_loss))
+
+        record = {
+            "epoch": epoch,
+            "lr": round(current_lr, 7),
+            "train_loss": round(train_loss, 5),
+            "val": val_metrics,
+            "elapsed_sec": round(elapsed, 2),
+        }
+        history.append(record)
+
+        improved = score > best_score + 1e-5
         if improved:
             best_score = score
-            best_val_bce = val_m["bce"]
             best_epoch = epoch
-            best_state = copy.deepcopy(eval_model.state_dict())
-            no_improve = 0
+            best_val_metrics = val_metrics
+            epochs_without_improve = 0
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "model_config": model_cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "normalizer": normalizer.to_dict(),
+                    "best_epoch": best_epoch,
+                    "best_val_metrics": best_val_metrics,
+                },
+                ckpt_path,
+            )
         else:
-            no_improve += 1
+            epochs_without_improve += 1
 
         if verbose:
-            mark = "*" if improved else " "
+            star = " *" if improved else ""
             print(
-                f"  Epoch {epoch:02d}/{cfg.epochs:02d} {mark} | "
-                f"train_bce={train_bce:.4f} | val_bce={val_m['bce']:.4f} | "
-                f"val_auc={val_m['auc']:.4f} | val_brier={val_m['brier']:.4f}"
+                f"Epoch {epoch:02d}/{train_cfg.epochs:02d} | lr={current_lr:.2e} | "
+                f"train_loss={train_loss:.4f} | val_auc={val_metrics['auc']:.4f} | "
+                f"val_acc={val_metrics['acc']:.4f} | val_bce={val_metrics['bce']:.4f} | "
+                f"{elapsed:.1f}s{star}"
             )
 
-        if no_improve >= cfg.patience:
+        if epochs_without_improve >= train_cfg.patience:
             if verbose:
-                print(f"  Early stopping at epoch {epoch} (best epoch={best_epoch}, val_bce={best_val_bce:.4f})")
+                print(f"Early stopping at epoch {epoch} (best epoch {best_epoch}).")
             break
 
-    # Restore best checkpoint and evaluate all splits
-    eval_model.load_state_dict(best_state)
-    temperature = fit_temperature_scaler(eval_model, eval_loaders["val"], device)
-    final_metrics = {
-        name: evaluate_model(eval_model, loader, device)
-        for name, loader in eval_loaders.items()
-    }
-    calibrated_metrics = {
-        name: evaluate_model(eval_model, loader, device, temperature=temperature)
-        for name, loader in eval_loaders.items()
-    }
+    # Reload best weights for final evaluation
+    ckpt = torch.load(ckpt_path, map_location=dev, weights_only=False)
+    model.load_state_dict(ckpt["model_state_dict"])
 
-    # Save artifacts for reproducibility and Moodle inference
-    out_dir = root / "artifacts" / cfg.dataset_name / cfg.run_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(best_state, out_dir / "best_model.pt")
-    stats.save(out_dir / "stats.json")
-    (out_dir / "train_config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
-    (out_dir / "model_config.json").write_text(json.dumps(asdict(model_cfg), indent=2), encoding="utf-8")
-    (out_dir / "metrics.json").write_text(
-        json.dumps(
-            {
-                "best_epoch": best_epoch,
-                "metrics": final_metrics,
-                "calibrated_metrics": calibrated_metrics,
-                "temperature": temperature,
-                "history": history,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    final_metrics: Dict[str, Any] = {
+        "best_epoch": best_epoch,
+        "num_parameters": model.count_parameters(),
+        "model_config": model_cfg.to_dict(),
+        "train_config": train_cfg.to_dict(),
+        "splits": {},
+    }
+    for name, loader in eval_loaders.items():
+        final_metrics["splits"][name] = evaluate_model(model, loader, dev, per_source=True)
+
+    (out_path / "metrics.json").write_text(json.dumps(final_metrics, indent=2), encoding="utf-8")
+    (out_path / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    if verbose:
+        print("\nFinal Best-Checkpoint Metrics:")
+        for name, m in final_metrics["splits"].items():
+            print(
+                f"  [{name:12s}] AUC={m['auc']:.4f} | ACC={m['acc']:.4f} | "
+                f"BCE={m['bce']:.4f} | RMSE={m['rmse']:.4f} | n={m['n']:,}"
+            )
+
+    return final_metrics
+
+
+def load_trained_model(
+    ckpt_path: str | Path,
+    device: Optional[str] = None,
+) -> Tuple[DomainAgnosticSemanticAKT, AuxNormalizer, Dict[str, Any]]:
+    """Load a saved checkpoint for inference or zero-shot cross-LMS evaluation."""
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    ckpt = torch.load(Path(ckpt_path), map_location=dev, weights_only=False)
+    model_cfg = ModelConfig.from_dict(ckpt["model_config"])
+    model = DomainAgnosticSemanticAKT(model_cfg).to(dev)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    normalizer = AuxNormalizer.from_dict(ckpt["normalizer"])
+    return model, normalizer, ckpt
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Domain-Agnostic Semantic AKT")
+    parser.add_argument("--bundle", type=str, required=True, help="Path to prebuilt .pt dataset bundle")
+    parser.add_argument("--out-dir", type=str, required=True, help="Directory to save checkpoint & metrics")
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--n-heads", type=int, default=4)
+    parser.add_argument("--n-encoder-layers", type=int, default=2)
+    parser.add_argument("--n-retriever-layers", type=int, default=2)
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--patience", type=int, default=6)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-balance-sources", action="store_true")
+    parser.add_argument("--device", type=str, default=None)
+    args = parser.parse_args()
+
+    splits, normalizer, _ = load_dataset_bundle(args.bundle)
+    emb_dim = splits["train"].emb_dim
+
+    model_cfg = ModelConfig(
+        emb_dim=emb_dim,
+        d_model=args.d_model,
+        n_heads=args.n_heads,
+        n_encoder_layers=args.n_encoder_layers,
+        n_retriever_layers=args.n_retriever_layers,
+        d_ff=args.d_model * 2,
+        dropout=args.dropout,
+    )
+    train_cfg = TrainConfig(
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        lr=args.lr,
+        patience=args.patience,
+        seed=args.seed,
+        balance_sources=not args.no_balance_sources,
+    )
+    train_kt_model(
+        splits=splits,
+        normalizer=normalizer,
+        model_cfg=model_cfg,
+        train_cfg=train_cfg,
+        out_dir=args.out_dir,
+        device=args.device,
+        verbose=True,
     )
 
-    return {
-        "dataset": cfg.dataset_name,
-        "run_name": cfg.run_name,
-        "best_epoch": best_epoch,
-        "metrics": final_metrics,
-        "calibrated_metrics": calibrated_metrics,
-        "temperature": temperature,
-        "artifact_dir": str(out_dir),
-    }
+
+if __name__ == "__main__":
+    main()
