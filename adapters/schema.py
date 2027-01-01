@@ -22,8 +22,14 @@ _WS_RE = re.compile(r"\s+")
 
 
 def normalize_concept_text(text: str) -> str:
-    """Shared text normalization so ASSISTments & Junyi land in the same MiniLM space."""
-    s = str(text or "").replace("_", " ").replace("×", "x")
+    """Shared text normalization across LMS adapters."""
+    s = (
+        str(text or "")
+        .replace("\xa0", " ")
+        .replace("’", "'")
+        .replace("_", " ")
+        .replace("×", "x")
+    )
     return _WS_RE.sub(" ", s).strip()
 
 
@@ -343,3 +349,31 @@ def verify_split_leakage(
         }
         if not tr_txt.isdisjoint(cold_txt):
             raise AssertionError(f"Cold concept-text leakage in train: {tr_txt & cold_txt}")
+
+
+def assign_lofo_splits(
+    events: List[CanonicalEvent],
+    held_out_filiere: str,
+    val_ratio: float = 0.15,
+    seed: str = "kt_hybrid_v1",
+) -> Dict[str, List[CanonicalEvent]]:
+    """
+    Leave-One-Filière-Out split using event.meta['filiere'].
+    Any student present in the held-out filière is strictly excluded from train/val.
+    """
+    test_events = [e for e in events if e.meta.get("filiere") == held_out_filiere]
+    test_students = {e.student_id for e in test_events}
+
+    pool_events = [e for e in events if e.student_id not in test_students]
+    pool_students = sorted({e.student_id for e in pool_events})
+
+    val_students = {
+        sid for sid in pool_students
+        if _stable_hash_unit(f"lofo_val::{held_out_filiere}::{sid}", seed) < val_ratio
+    }
+    train_events = [e for e in pool_events if e.student_id not in val_students]
+    val_events = [e for e in pool_events if e.student_id in val_students]
+
+    assert not (test_students & {e.student_id for e in train_events}), "LOFO student leakage!"
+    assert not (test_students & {e.student_id for e in val_events}), "LOFO student leakage!"
+    return {"train": train_events, "val": val_events, "test": test_events}
